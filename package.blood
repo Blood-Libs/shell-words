@@ -1,0 +1,11 @@
+/// Pure Blood zero-allocation POSIX Shell (IEEE Std 1003.1 §2.2), Bourne/Bash,
+/// shlex, ANSI-C ($'...'), and Windows CommandLineToArgvW word splitting,
+/// quoting, and joining codec over `str` and arbitrary `[u8]` byte slices.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "shell_words"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

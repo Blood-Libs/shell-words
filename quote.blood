@@ -1,0 +1,672 @@
+/// Zero-allocation POSIX shell quoting and joining compatible with both
+/// `tmiasko/shell-words 1.1.1` (`quote` / `join`) and `comex/rust-shlex 2.0.1`
+/// (`try_quote` / `try_join` / `Quoter`), plus classic POSIX `[A-Za-z0-9_@%+=:,./-]`
+/// safe-character classification.
+///
+/// `is_safe_unquoted`, `quote_into`, `try_quote_into`, `quote_into_with`, and
+/// `quoted_len` perform **0 heap allocations** (proven by `@budget(max_heap_allocs: 0)`).
+namespace shell_words
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Character & Slice Safety Predicates
+// ---------------------------------------------------------------------------
+
+/// True if `b` belongs to the classic POSIX unquoted safe set `[A-Za-z0-9_@%+=:,./-]`.
+@inline(always)
+pub fn is_safe_unquoted_byte(b: u8) -> bool {
+    if b >= 97u8 && b <= 122u8 {
+        return true
+    }
+    if b >= 65u8 && b <= 90u8 {
+        return true
+    }
+    if b >= 48u8 && b <= 57u8 {
+        return true
+    }
+    b == 95u8   // '_'
+        || b == 64u8  // '@'
+        || b == 37u8  // '%'
+        || b == 43u8  // '+'
+        || b == 61u8  // '='
+        || b == 58u8  // ':'
+        || b == 44u8  // ','
+        || b == 46u8  // '.'
+        || b == 47u8  // '/'
+        || b == 45u8  // '-'
+}
+
+/// True if `s` is non-empty and every byte is in `[A-Za-z0-9_@%+=:,./-]`.
+/// Performs 0 heap allocations.
+@inline
+pub fn is_safe_unquoted(s: [u8]) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if !is_safe_unquoted_byte(s[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// True if `b` is one of the 22 special ASCII bytes quoted by `shell-words 1.1.1`.
+@inline(always)
+pub fn is_shell_words_special_byte(b: u8) -> bool {
+    if b >= 128u8 {
+        return false
+    }
+    b == 0x0Au8   // '\n'
+        || b == 0x27u8 // '\''
+        || b == 0x7Cu8 // '|'
+        || b == 0x26u8 // '&'
+        || b == 0x3Bu8 // ';'
+        || b == 0x3Cu8 // '<'
+        || b == 0x3Eu8 // '>'
+        || b == 0x28u8 // '('
+        || b == 0x29u8 // ')'
+        || b == 0x24u8 // '$'
+        || b == 0x60u8 // '`'
+        || b == 0x5Cu8 // '\\'
+        || b == 0x22u8 // '"'
+        || b == 0x20u8 // ' '
+        || b == 0x09u8 // '\t'
+        || b == 0x2Au8 // '*'
+        || b == 0x3Fu8 // '?'
+        || b == 0x5Bu8 // '['
+        || b == 0x23u8 // '#'
+        || b == 0x7Eu8 // '~'
+        || b == 0x3Du8 // '='
+        || b == 0x25u8 // '%'
+}
+
+/// True if `s` is non-empty and passes through `shell-words 1.1.1::quote` unchanged.
+@inline
+pub fn is_shell_words_safe(s: [u8]) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if is_shell_words_special_byte(s[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// True if ASCII byte `b` (`< 128`) is allowed unquoted by `shlex 2.0.1`.
+@inline(always)
+pub fn is_shlex_unquoted_byte(b: u8) -> bool {
+    if b >= 97u8 && b <= 122u8 {
+        return true
+    }
+    if b >= 65u8 && b <= 90u8 {
+        return true
+    }
+    if b >= 48u8 && b <= 57u8 {
+        return true
+    }
+    b == 43u8   // '+'
+        || b == 45u8  // '-'
+        || b == 46u8  // '.'
+        || b == 47u8  // '/'
+        || b == 58u8  // ':'
+        || b == 64u8  // '@'
+        || b == 93u8  // ']'
+        || b == 95u8  // '_'
+}
+
+/// True if `s` is non-empty and passes through `shlex 2.0.1::try_quote` unchanged.
+@inline
+pub fn is_shlex_safe(s: [u8]) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if !is_shlex_unquoted_byte(s[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Internal Single-Quote & Shlex Chunked Engines (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Emit `s` using single quotes with `'\''` for embedded `'`, or pass-through if `!needs_quote`.
+priv fn write_single_quoted_style(
+    s: [u8],
+    needs_quote: bool,
+    sq_count: u64,
+    mut out: [u8],
+) -> u64 fails { QuoteError } {
+    let n: u64 = s.len()
+    let cap: u64 = out.len()
+    if n == 0u64 {
+        if cap < 2u64 {
+            fail .BufferTooSmall { needed: 2u64, capacity: cap }
+        }
+        out[0u64] = 0x27u8
+        out[1u64] = 0x27u8
+        return 2u64
+    }
+    if !needs_quote {
+        if cap < n {
+            fail .BufferTooSmall { needed: n, capacity: cap }
+        }
+        let _ = std.slice.copy_bytes(mut out[0u64..n], s)
+        return n
+    }
+    let needed: u64 = n + 2u64 + sq_count * 3u64
+    if cap < needed {
+        fail .BufferTooSmall { needed, capacity: cap }
+    }
+    let w: u64 = 0u64
+    out[w] = 0x27u8
+    w += 1u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s[i]
+        if b == 0x27u8 {
+            out[w] = 0x27u8
+            out[w + 1u64] = 0x5Cu8
+            out[w + 2u64] = 0x27u8
+            out[w + 3u64] = 0x27u8
+            w += 4u64
+        } else {
+            out[w] = b
+            w += 1u64
+        }
+        i += 1u64
+    }
+    out[w] = 0x27u8
+    w += 1u64
+    w
+}
+
+/// `shell-words 1.1.1` exact zero-alloc quoter into `out`.
+priv fn quote_shell_words_into(s: [u8], mut out: [u8]) -> u64 fails { QuoteError } {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return write_single_quoted_style(s, true, 0u64, mut out)?
+    }
+    let special: bool = false
+    let sq_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s[i]
+        if b == 0x27u8 {
+            special = true
+            sq_count += 1u64
+        } else if is_shell_words_special_byte(b) {
+            special = true
+        }
+        i += 1u64
+    }
+    write_single_quoted_style(s, special, sq_count, mut out)?
+}
+
+/// Classic POSIX safe-set `[A-Za-z0-9_@%+=:,./-]` zero-alloc quoter into `out`.
+priv fn quote_posix_safe_into(s: [u8], mut out: [u8]) -> u64 fails { QuoteError } {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return write_single_quoted_style(s, true, 0u64, mut out)?
+    }
+    let needs: bool = false
+    let sq_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s[i]
+        if b == 0x27u8 {
+            needs = true
+            sq_count += 1u64
+        } else if !is_safe_unquoted_byte(b) {
+            needs = true
+        }
+        i += 1u64
+    }
+    write_single_quoted_style(s, needs, sq_count, mut out)?
+}
+
+const SHLEX_UNQUOTED_BIT: u8 = 1u8
+const SHLEX_SINGLE_BIT: u8 = 2u8
+const SHLEX_DOUBLE_BIT: u8 = 4u8
+
+const STRAT_UNQUOTED: u8 = 0u8
+const STRAT_SINGLE: u8 = 1u8
+const STRAT_DOUBLE: u8 = 2u8
+
+@inline(always)
+priv fn shlex_single_ok(c: u8) -> bool {
+    c != 0x27u8 && c != 0x5Eu8 && c != 0x5Cu8
+}
+
+@inline(always)
+priv fn shlex_double_ok(c: u8) -> bool {
+    c != 0x60u8 && c != 0x24u8 && c != 0x21u8 && c != 0x5Eu8
+}
+
+/// Pick longest chunk prefix `(chunk_len, strategy)` matching `shlex 2.0.1::bytes::quoting_strategy`.
+@inline
+priv fn shlex_chunk_strategy(s: [u8], start: u64) -> (u64, u8) {
+    let n: u64 = s.len()
+    let prev_ok: u8 = SHLEX_UNQUOTED_BIT | SHLEX_SINGLE_BIT | SHLEX_DOUBLE_BIT
+    let i: u64 = 0u64
+    if s[start] == 0x5Eu8 {
+        // '^' is allowed only immediately after an opening single quote (Bash history workaround).
+        prev_ok = SHLEX_SINGLE_BIT
+        i = 1u64
+    }
+    while start + i < n {
+        let c: u8 = s[start + i]
+        let cur_ok: u8 = prev_ok
+        if c >= 128u8 {
+            cur_ok = cur_ok & (SHLEX_SINGLE_BIT | SHLEX_DOUBLE_BIT)
+        } else {
+            if !is_shlex_unquoted_byte(c) {
+                cur_ok = cur_ok & (SHLEX_SINGLE_BIT | SHLEX_DOUBLE_BIT)
+            }
+            if !shlex_single_ok(c) {
+                cur_ok = cur_ok & (SHLEX_UNQUOTED_BIT | SHLEX_DOUBLE_BIT)
+            }
+            if !shlex_double_ok(c) {
+                cur_ok = cur_ok & (SHLEX_UNQUOTED_BIT | SHLEX_SINGLE_BIT)
+            }
+        }
+        if cur_ok == 0u8 {
+            break
+        }
+        prev_ok = cur_ok
+        i += 1u64
+    }
+    let strat: u8 = if (prev_ok & SHLEX_UNQUOTED_BIT) != 0u8 {
+        STRAT_UNQUOTED
+    } else if (prev_ok & SHLEX_SINGLE_BIT) != 0u8 {
+        STRAT_SINGLE
+    } else {
+        STRAT_DOUBLE
+    }
+    (i, strat)
+}
+
+/// Exact `shlex 2.0.1` chunked quoter writing into `out` with **0 heap allocations**.
+priv fn quote_shlex_into(s: [u8], mut out: [u8]) -> u64 fails { QuoteError } {
+    let n: u64 = s.len()
+    let cap: u64 = out.len()
+    if n == 0u64 {
+        if cap < 2u64 {
+            fail .BufferTooSmall { needed: 2u64, capacity: cap }
+        }
+        out[0u64] = 0x27u8
+        out[1u64] = 0x27u8
+        return 2u64
+    }
+
+    let pos: u64 = 0u64
+    let written: u64 = 0u64
+    while pos < n {
+        let (clen, strat): (u64, u8) = shlex_chunk_strategy(s, pos)
+        if strat == STRAT_UNQUOTED {
+            let k: u64 = 0u64
+            while k < clen {
+                if written < cap {
+                    out[written] = s[pos + k]
+                }
+                written += 1u64
+                k += 1u64
+            }
+        } else if strat == STRAT_SINGLE {
+            if written < cap {
+                out[written] = 0x27u8
+            }
+            written += 1u64
+            let k: u64 = 0u64
+            while k < clen {
+                if written < cap {
+                    out[written] = s[pos + k]
+                }
+                written += 1u64
+                k += 1u64
+            }
+            if written < cap {
+                out[written] = 0x27u8
+            }
+            written += 1u64
+        } else {
+            if written < cap {
+                out[written] = 0x22u8
+            }
+            written += 1u64
+            let k: u64 = 0u64
+            while k < clen {
+                let c: u8 = s[pos + k]
+                if c == 0x24u8 || c == 0x60u8 || c == 0x22u8 || c == 0x5Cu8 {
+                    if written < cap {
+                        out[written] = 0x5Cu8
+                    }
+                    written += 1u64
+                }
+                if written < cap {
+                    out[written] = c
+                }
+                written += 1u64
+                k += 1u64
+            }
+            if written < cap {
+                out[written] = 0x22u8
+            }
+            written += 1u64
+        }
+        pos += clen
+    }
+
+    if written > cap {
+        fail .BufferTooSmall { needed: written, capacity: cap }
+    }
+    written
+}
+
+// ---------------------------------------------------------------------------
+// Public Zero-Alloc Quoting APIs
+// ---------------------------------------------------------------------------
+
+/// Compute the exact byte length produced by `quoter` for `s` with **0 heap allocations**.
+pub fn quoted_len(s: [u8], quoter: Quoter) -> u64 fails { QuoteError } {
+    if !quoter.allow_nul {
+        if find_nul(s) is .Some(offset) {
+            fail .NulByte { offset }
+        }
+    }
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return 2u64
+    }
+    match quoter.style {
+        .ShellWords => {
+            let special: bool = false
+            let sq_count: u64 = 0u64
+            let i: u64 = 0u64
+            while i < n {
+                let b: u8 = s[i]
+                if b == 0x27u8 {
+                    special = true
+                    sq_count += 1u64
+                } else if is_shell_words_special_byte(b) {
+                    special = true
+                }
+                i += 1u64
+            }
+            if !special { n } else { n + 2u64 + sq_count * 3u64 }
+        }
+        .PosixSafe => {
+            let needs: bool = false
+            let sq_count: u64 = 0u64
+            let i: u64 = 0u64
+            while i < n {
+                let b: u8 = s[i]
+                if b == 0x27u8 {
+                    needs = true
+                    sq_count += 1u64
+                } else if !is_safe_unquoted_byte(b) {
+                    needs = true
+                }
+                i += 1u64
+            }
+            if !needs { n } else { n + 2u64 + sq_count * 3u64 }
+        }
+        .Shlex => {
+            let pos: u64 = 0u64
+            let total: u64 = 0u64
+            while pos < n {
+                let (clen, strat): (u64, u8) = shlex_chunk_strategy(s, pos)
+                if strat == STRAT_UNQUOTED {
+                    total += clen
+                } else if strat == STRAT_SINGLE {
+                    total += clen + 2u64
+                } else {
+                    total += 2u64
+                    let k: u64 = 0u64
+                    while k < clen {
+                        let c: u8 = s[pos + k]
+                        if c == 0x24u8 || c == 0x60u8 || c == 0x22u8 || c == 0x5Cu8 {
+                            total += 2u64
+                        } else {
+                            total += 1u64
+                        }
+                        k += 1u64
+                    }
+                }
+                pos += clen
+            }
+            total
+        }
+    }
+}
+
+/// Quote `s` into `out` according to `quoter` with **0 heap allocations**.
+pub fn quote_into_with(s: [u8], quoter: Quoter, mut out: [u8]) -> u64 fails { QuoteError } {
+    if !quoter.allow_nul {
+        if find_nul(s) is .Some(offset) {
+            fail .NulByte { offset }
+        }
+    }
+    match quoter.style {
+        .ShellWords => quote_shell_words_into(s, mut out)?,
+        .Shlex => quote_shlex_into(s, mut out)?,
+        .PosixSafe => quote_posix_safe_into(s, mut out)?,
+    }
+}
+
+/// Quote `s` into `out` using `shell-words 1.1.1` rules with **0 heap allocations**.
+pub fn quote_into(s: [u8], mut out: [u8]) -> u64 fails { QuoteError } {
+    quote_shell_words_into(s, mut out)?
+}
+
+/// Quote `s` into `out` using `shlex 2.0.1` rules (rejecting embedded NUL bytes)
+/// with **0 heap allocations**.
+pub fn try_quote_into(s: [u8], mut out: [u8]) -> u64 fails { QuoteError } {
+    quote_into_with(s, Quoter.new(), mut out)?
+}
+
+/// Method alias for `quote_into_with`.
+@inline
+pub fn Quoter.quote_into(q: Quoter, s: [u8], mut out: [u8]) -> u64 fails { QuoteError } {
+    quote_into_with(s, q, mut out)?
+}
+
+// ---------------------------------------------------------------------------
+// Allocating String & Byte Convenience APIs
+// ---------------------------------------------------------------------------
+
+/// Quote arbitrary bytes using `q`, returning an owned `Vec<u8>`.
+pub fn Quoter.quote_bytes(q: Quoter, s: [u8]) -> Vec<u8> fails { QuoteError } {
+    let need: u64 = quoted_len(s, q)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(need)
+    let dst: [u8] = out.slice_mut(0u64, need)
+    let _ = quote_into_with(s, q, mut dst)?
+    out.into_vec()
+}
+
+/// Quote a UTF-8 `str` using `q`, returning an owned UTF-8 `str`.
+pub fn Quoter.quote(q: Quoter, s: str) -> str fails { QuoteError } {
+    let need: u64 = quoted_len(s, q)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(need)
+    let dst: [u8] = out.slice_mut(0u64, need)
+    let _ = quote_into_with(s, q, mut dst)?
+    // Inserting ASCII quotes/backslashes around valid UTF-8 always produces valid UTF-8.
+    out.into_str_lossy()
+}
+
+/// Join UTF-8 words with single ASCII spaces, quoting each word according to `q`.
+pub fn Quoter.join(q: Quoter, words: [str]) -> str fails { QuoteError } {
+    let n: u64 = words.len()
+    if n == 0u64 {
+        return ""
+    }
+    let total: u64 = n - 1u64
+    let i: u64 = 0u64
+    while i < n {
+        total += quoted_len(words[i], q)?
+        i += 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(total)
+    let dst: [u8] = out.slice_mut(0u64, total)
+    let pos: u64 = 0u64
+    let j: u64 = 0u64
+    while j < n {
+        if j > 0u64 {
+            dst[pos] = 0x20u8
+            pos += 1u64
+        }
+        let wlen: u64 = quote_into_with(words[j], q, mut dst[pos..total])?
+        pos += wlen
+        j += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Join arbitrary byte words with single ASCII spaces, quoting each word according to `q`.
+pub fn Quoter.join_bytes(q: Quoter, words: [Vec<u8>]) -> Vec<u8> fails { QuoteError } {
+    let n: u64 = words.len()
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    let total: u64 = n - 1u64
+    let i: u64 = 0u64
+    while i < n {
+        total += quoted_len(words[i].view_of(), q)?
+        i += 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(total)
+    let dst: [u8] = out.slice_mut(0u64, total)
+    let pos: u64 = 0u64
+    let j: u64 = 0u64
+    while j < n {
+        if j > 0u64 {
+            dst[pos] = 0x20u8
+            pos += 1u64
+        }
+        let wlen: u64 = quote_into_with(words[j].view_of(), q, mut dst[pos..total])?
+        pos += wlen
+        j += 1u64
+    }
+    out.into_vec()
+}
+
+/// Infallibly append `s` quoted with `shell-words 1.1.1` rules into `out`.
+priv fn push_shell_words_quoted(mut out: std.bytes.Bytes, s: [u8]) {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        out.push_byte(0x27u8)
+        out.push_byte(0x27u8)
+        return ()
+    }
+    let special: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        if is_shell_words_special_byte(s[i]) {
+            special = true
+            break
+        }
+        i += 1u64
+    }
+    if !special {
+        out.push_bytes(s)
+        return ()
+    }
+    out.push_byte(0x27u8)
+    let j: u64 = 0u64
+    while j < n {
+        let b: u8 = s[j]
+        if b == 0x27u8 {
+            out.push_byte(0x27u8)
+            out.push_byte(0x5Cu8)
+            out.push_byte(0x27u8)
+            out.push_byte(0x27u8)
+        } else {
+            out.push_byte(b)
+        }
+        j += 1u64
+    }
+    out.push_byte(0x27u8)
+}
+
+/// Quote a UTF-8 `str` with exact `shell-words 1.1.1::quote` parity (infallible).
+pub fn quote(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    push_shell_words_quoted(mut out, s)
+    out.into_str_lossy()
+}
+
+/// Quote arbitrary bytes with exact `shell-words 1.1.1::quote` parity (infallible).
+pub fn quote_bytes(s: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    push_shell_words_quoted(mut out, s)
+    out.into_vec()
+}
+
+/// Quote a UTF-8 `str` with exact `shlex 2.0.1::try_quote` parity (rejects embedded `\0`).
+pub fn try_quote(s: str) -> str fails { QuoteError } {
+    Quoter.new().quote(s)?
+}
+
+/// Quote arbitrary bytes with exact `shlex 2.0.1::bytes::try_quote` parity (rejects embedded `\0`).
+pub fn try_quote_bytes(s: [u8]) -> Vec<u8> fails { QuoteError } {
+    Quoter.new().quote_bytes(s)?
+}
+
+/// Join UTF-8 words with exact `shell-words 1.1.1::join` parity (infallible).
+pub fn join(words: [str]) -> str {
+    let n: u64 = words.len()
+    if n == 0u64 {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 8u64)
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            out.push_byte(0x20u8)
+        }
+        push_shell_words_quoted(mut out, words[i])
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Join UTF-8 words with exact `shlex 2.0.1::try_join` parity (rejects embedded `\0`).
+pub fn try_join(words: [str]) -> str fails { QuoteError } {
+    Quoter.new().join(words)?
+}
+
+/// Join arbitrary byte words with `shell-words 1.1.1` rules (infallible).
+pub fn join_bytes(words: [Vec<u8>]) -> Vec<u8> {
+    let n: u64 = words.len()
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 8u64)
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            out.push_byte(0x20u8)
+        }
+        push_shell_words_quoted(mut out, words[i].view_of())
+        i += 1u64
+    }
+    out.into_vec()
+}
+
+/// Join arbitrary byte words with exact `shlex 2.0.1::bytes::try_join` parity (rejects `\0`).
+pub fn try_join_bytes(words: [Vec<u8>]) -> Vec<u8> fails { QuoteError } {
+    Quoter.new().join_bytes(words)?
+}

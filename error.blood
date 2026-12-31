@@ -1,0 +1,391 @@
+/// Zero-allocation error taxonomy (`ParseError`, `QuoteError`), configuration
+/// structs (`SplitOptions`, `QuoteStyle`, `Quoter`), and shared low-level
+/// byte/hex/UTF-8 primitives for `shell_words`.
+///
+/// Every error and option type is `@derive(Copy, Eq, Show)` so zero-allocation
+/// streaming cursors (`WordIter`, `WindowsWordIter`) and `@budget(max_heap_allocs: 0)`
+/// callers stay heap-free on both success and error paths.
+namespace shell_words
+
+/// Recoverable errors returned while splitting a shell command line.
+@derive(Copy, Eq, Show)
+pub enum ParseError {
+    /// A single-quoted string (`'...'` or `$'...'`) opened at byte `offset` reached EOF unclosed.
+    UnclosedSingleQuote { pub offset: u64 }
+    /// A double-quoted string (`"..."`) opened at byte `offset` reached EOF unclosed.
+    UnclosedDoubleQuote { pub offset: u64 }
+    /// An unescaped backslash (`\`) at byte `offset` appeared at EOF when `trailing_backslash_error` is enabled.
+    TrailingBackslash { pub offset: u64 }
+    /// Caller-provided output slice was smaller than the `needed` word length.
+    BufferTooSmall { pub needed: u64, pub capacity: u64 }
+    /// Decoded word contained invalid UTF-8 at byte `offset` when `str` output was requested.
+    InvalidUtf8 { pub offset: u64 }
+}
+
+/// Recoverable errors returned while shell-quoting arguments.
+@derive(Copy, Eq, Show)
+pub enum QuoteError {
+    /// Input contained an embedded NUL (`0x00`) byte at `offset` (disallowed by POSIX shells).
+    NulByte { pub offset: u64 }
+    /// Caller-provided output slice was smaller than the `needed` quoted byte length.
+    BufferTooSmall { pub needed: u64, pub capacity: u64 }
+}
+
+/// Splitting semantics preset / configuration for `WordIter`, `split_with`, and `split_bytes_with`.
+@derive(Copy, Eq, Show)
+pub struct SplitOptions {
+    /// Ignore `#...` comments starting at a word boundary until `\n` or EOF.
+    pub comments: bool
+    /// Treat carriage return (`\r`, `0x0D`) as an ASCII word delimiter in addition to `' '`, `'\t'`, `'\n'`.
+    pub cr_as_whitespace: bool
+    /// Return `ParseError.TrailingBackslash` on trailing unescaped `\` at EOF (`shlex` mode)
+    /// instead of emitting a literal `\` (`shell_words` mode).
+    pub trailing_backslash_error: bool
+    /// In delimiter state, let `\<LF>` start an empty word (`true` matches `shlex 2.0.1`)
+    /// rather than discarding the line continuation before starting a word (`false` matches POSIX §2.2.1 & `shell-words 1.1.1`).
+    pub backslash_newline_starts_word: bool
+    /// Decode POSIX.1-2024 / Bash ANSI-C `$'...'` quoted strings when `true`.
+    pub ansi_c_quotes: bool
+}
+
+/// Exact 1:1 parity preset matching `tmiasko/shell-words` `1.1.1` (POSIX.1-2008 §2.2).
+@inline
+pub fn SplitOptions.shell_words() -> SplitOptions {
+    SplitOptions {
+        comments: true,
+        cr_as_whitespace: false,
+        trailing_backslash_error: false,
+        backslash_newline_starts_word: false,
+        ansi_c_quotes: false,
+    }
+}
+
+/// Exact 1:1 parity preset matching `comex/rust-shlex` `2.0.1`.
+@inline
+pub fn SplitOptions.shlex() -> SplitOptions {
+    SplitOptions {
+        comments: true,
+        cr_as_whitespace: false,
+        trailing_backslash_error: true,
+        backslash_newline_starts_word: true,
+        ansi_c_quotes: false,
+    }
+}
+
+/// POSIX preset that also treats `\r` (`0x0D`) as ASCII whitespace and errors on trailing `\`.
+@inline
+pub fn SplitOptions.posix_crlf() -> SplitOptions {
+    SplitOptions {
+        comments: true,
+        cr_as_whitespace: true,
+        trailing_backslash_error: true,
+        backslash_newline_starts_word: false,
+        ansi_c_quotes: false,
+    }
+}
+
+/// Bourne/Bash preset enabling POSIX.1-2024 ANSI-C `$'...'` quoting alongside POSIX rules.
+@inline
+pub fn SplitOptions.bash() -> SplitOptions {
+    SplitOptions {
+        comments: true,
+        cr_as_whitespace: false,
+        trailing_backslash_error: true,
+        backslash_newline_starts_word: false,
+        ansi_c_quotes: true,
+    }
+}
+
+/// Default splitting options (`SplitOptions.shell_words()`).
+@inline
+pub fn SplitOptions.default() -> SplitOptions {
+    SplitOptions.shell_words()
+}
+
+/// Return a copy with `comments` toggled.
+@inline
+pub fn SplitOptions.with_comments(o: SplitOptions, comments: bool) -> SplitOptions {
+    SplitOptions {
+        comments,
+        cr_as_whitespace: o.cr_as_whitespace,
+        trailing_backslash_error: o.trailing_backslash_error,
+        backslash_newline_starts_word: o.backslash_newline_starts_word,
+        ansi_c_quotes: o.ansi_c_quotes,
+    }
+}
+
+/// Return a copy with `cr_as_whitespace` toggled.
+@inline
+pub fn SplitOptions.with_cr_as_whitespace(o: SplitOptions, cr_as_whitespace: bool) -> SplitOptions {
+    SplitOptions {
+        comments: o.comments,
+        cr_as_whitespace,
+        trailing_backslash_error: o.trailing_backslash_error,
+        backslash_newline_starts_word: o.backslash_newline_starts_word,
+        ansi_c_quotes: o.ansi_c_quotes,
+    }
+}
+
+/// Return a copy with `trailing_backslash_error` toggled.
+@inline
+pub fn SplitOptions.with_trailing_backslash_error(
+    o: SplitOptions,
+    trailing_backslash_error: bool,
+) -> SplitOptions {
+    SplitOptions {
+        comments: o.comments,
+        cr_as_whitespace: o.cr_as_whitespace,
+        trailing_backslash_error,
+        backslash_newline_starts_word: o.backslash_newline_starts_word,
+        ansi_c_quotes: o.ansi_c_quotes,
+    }
+}
+
+/// Return a copy with `backslash_newline_starts_word` toggled.
+@inline
+pub fn SplitOptions.with_backslash_newline_starts_word(
+    o: SplitOptions,
+    backslash_newline_starts_word: bool,
+) -> SplitOptions {
+    SplitOptions {
+        comments: o.comments,
+        cr_as_whitespace: o.cr_as_whitespace,
+        trailing_backslash_error: o.trailing_backslash_error,
+        backslash_newline_starts_word,
+        ansi_c_quotes: o.ansi_c_quotes,
+    }
+}
+
+/// Return a copy with `ansi_c_quotes` toggled.
+@inline
+pub fn SplitOptions.with_ansi_c_quotes(o: SplitOptions, ansi_c_quotes: bool) -> SplitOptions {
+    SplitOptions {
+        comments: o.comments,
+        cr_as_whitespace: o.cr_as_whitespace,
+        trailing_backslash_error: o.trailing_backslash_error,
+        backslash_newline_starts_word: o.backslash_newline_starts_word,
+        ansi_c_quotes,
+    }
+}
+
+/// Quoting algorithm preset for `Quoter`, `quote_into_with`, and `quote_with`.
+@derive(Copy, Eq, Show)
+pub enum QuoteStyle {
+    /// Exact 1:1 parity with `tmiasko/shell-words` `1.1.1` (`'...'` with `'\''` for embedded `'`).
+    ShellWords
+    /// Exact 1:1 parity with `comex/rust-shlex` `2.0.1` (chunked unquoted / single / double strategy).
+    Shlex
+    /// Minimal POSIX quoting using the `[A-Za-z0-9_@%+=:,./-]` safe set and `'\''` single-quoting.
+    PosixSafe
+}
+
+/// Configurable shell quoter (mirrors `shlex::Quoter` plus `QuoteStyle` selection).
+@derive(Copy, Eq, Show)
+pub struct Quoter {
+    /// Quoting algorithm to apply.
+    pub style: QuoteStyle
+    /// Whether NUL (`0x00`) bytes are permitted (`false` by default in `Shlex` / `PosixSafe`).
+    pub allow_nul: bool
+}
+
+/// Create a `Quoter` with `shlex 2.0.1` defaults (`QuoteStyle.Shlex`, `allow_nul: false`).
+@inline
+pub fn Quoter.new() -> Quoter {
+    Quoter { style: .Shlex, allow_nul: false }
+}
+
+/// Create a `Quoter` matching `shell-words 1.1.1` (`QuoteStyle.ShellWords`, `allow_nul: true`).
+@inline
+pub fn Quoter.shell_words() -> Quoter {
+    Quoter { style: .ShellWords, allow_nul: true }
+}
+
+/// Create a `Quoter` using the `[A-Za-z0-9_@%+=:,./-]` safe set (`allow_nul: false`).
+@inline
+pub fn Quoter.posix_safe() -> Quoter {
+    Quoter { style: .PosixSafe, allow_nul: false }
+}
+
+/// Return a copy with `allow_nul` updated.
+@inline
+pub fn Quoter.with_allow_nul(q: Quoter, allow_nul: bool) -> Quoter {
+    Quoter { style: q.style, allow_nul }
+}
+
+/// Return a copy with `style` updated.
+@inline
+pub fn Quoter.with_style(q: Quoter, style: QuoteStyle) -> Quoter {
+    Quoter { style, allow_nul: q.allow_nul }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Byte, Hex & UTF-8 Primitives
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation byte-slice equality.
+@inline(always)
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Return the byte index of the first NUL (`0x00`) byte in `s`, if any.
+@inline(always)
+pub fn find_nul(s: [u8]) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        if s[i] == 0u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Convert a `0..15` nibble to its lowercase ASCII hex digit (`'0'..'9'`, `'a'..'f'`).
+@inline(always)
+pub fn hex_digit_lower(nibble: u8) -> u8 {
+    let v: u8 = nibble & 0x0Fu8
+    if v < 10u8 {
+        48u8 + v
+    } else {
+        87u8 + v
+    }
+}
+
+/// Parse an ASCII hex digit (`0-9`, `a-f`, `A-F`) into `0..15`.
+@inline(always)
+pub fn parse_hex_digit(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else {
+        .None
+    }
+}
+
+/// Encode a Unicode scalar value (`cp`, mapping surrogates / `> 0x10FFFF` to `U+FFFD`)
+/// as 1..4 UTF-8 bytes into `out[at..]` if capacity permits, returning the UTF-8 byte count.
+/// Zero heap allocations.
+@inline
+pub fn encode_utf8_scalar_into(cp0: u32, mut out: [u8], at: u64) -> u64 {
+    let cp: u32 = if cp0 > 0x10_FFFFu32 || (cp0 >= 0xD800u32 && cp0 <= 0xDFFFu32) {
+        0xFFFDu32
+    } else {
+        cp0
+    }
+    let cap: u64 = out.len()
+    if cp < 0x80u32 {
+        if at < cap {
+            out[at] = cp.to_u8()
+        }
+        1u64
+    } else if cp < 0x800u32 {
+        if at + 1u64 < cap {
+            out[at] = (0xC0u32 | (cp >> 6u32)).to_u8()
+            out[at + 1u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        }
+        2u64
+    } else if cp < 0x1_0000u32 {
+        if at + 2u64 < cap {
+            out[at] = (0xE0u32 | (cp >> 12u32)).to_u8()
+            out[at + 1u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+            out[at + 2u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        }
+        3u64
+    } else {
+        if at + 3u64 < cap {
+            out[at] = (0xF0u32 | (cp >> 18u32)).to_u8()
+            out[at + 1u64] = (0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8()
+            out[at + 2u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+            out[at + 3u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        }
+        4u64
+    }
+}
+
+/// Sentinel returned by `decode_utf8_scalar_at` when bytes at `at` are not valid UTF-8.
+pub const INVALID_UTF8_SCALAR: u32 = 0xFFFF_FFFFu32
+
+/// Decode one UTF-8 scalar at `s[at..]`. Returns `(scalar, byte_len)` on valid UTF-8,
+/// or `(INVALID_UTF8_SCALAR, 1u64)` if `s[at]` does not start a valid UTF-8 sequence.
+/// Strictly enforces minimal-length encoding and rejects UTF-16 surrogates (RFC 3629).
+@inline
+pub fn decode_utf8_scalar_at(s: [u8], at: u64) -> (u32, u64) {
+    let n: u64 = s.len()
+    if at >= n {
+        return (INVALID_UTF8_SCALAR, 0u64)
+    }
+    let b0: u8 = s[at]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1u64)
+    }
+    if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+        if at + 1u64 >= n {
+            return (INVALID_UTF8_SCALAR, 1u64)
+        }
+        let b1: u8 = s[at + 1u64]
+        if (b1 & 0xC0u8) != 0x80u8 {
+            return (INVALID_UTF8_SCALAR, 1u64)
+        }
+        let cp: u32 = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+        return (cp, 2u64)
+    }
+    if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+        if at + 2u64 >= n {
+            return (INVALID_UTF8_SCALAR, 1u64)
+        }
+        let b1: u8 = s[at + 1u64]
+        let b2: u8 = s[at + 2u64]
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 {
+            return (INVALID_UTF8_SCALAR, 1u64)
+        }
+        if b0 == 0xE0u8 && b1 < 0xA0u8 {
+            return (INVALID_UTF8_SCALAR, 1u64)
+        }
+        if b0 == 0xEDu8 && b1 >= 0xA0u8 {
+            return (INVALID_UTF8_SCALAR, 1u64)
+        }
+        let cp: u32 = ((b0 & 0x0Fu8).to_u32() << 12u32)
+            | ((b1 & 0x3Fu8).to_u32() << 6u32)
+            | (b2 & 0x3Fu8).to_u32()
+        return (cp, 3u64)
+    }
+    if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+        if at + 3u64 >= n {
+            return (INVALID_UTF8_SCALAR, 1u64)
+        }
+        let b1: u8 = s[at + 1u64]
+        let b2: u8 = s[at + 2u64]
+        let b3: u8 = s[at + 3u64]
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+            return (INVALID_UTF8_SCALAR, 1u64)
+        }
+        if b0 == 0xF0u8 && b1 < 0x90u8 {
+            return (INVALID_UTF8_SCALAR, 1u64)
+        }
+        if b0 == 0xF4u8 && b1 >= 0x90u8 {
+            return (INVALID_UTF8_SCALAR, 1u64)
+        }
+        let cp: u32 = ((b0 & 0x07u8).to_u32() << 18u32)
+            | ((b1 & 0x3Fu8).to_u32() << 12u32)
+            | ((b2 & 0x3Fu8).to_u32() << 6u32)
+            | (b3 & 0x3Fu8).to_u32()
+        return (cp, 4u64)
+    }
+    (INVALID_UTF8_SCALAR, 1u64)
+}

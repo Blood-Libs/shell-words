@@ -1,0 +1,109 @@
+# `shell_words` — Pure Blood Zero-Alloc POSIX Shell, `shlex`, ANSI-C & Windows Word Codec
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/shell-words@v0.1.0 --name shell_words` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+Clean-room, zero-allocation command-line word splitting, quoting, and joining codec in pure
+**Blood `v0.0.26`**, with 1:1 behavioral parity against both
+[`tmiasko/shell-words`](https://github.com/tmiasko/shell-words) (`1.1.1`) and
+[`comex/rust-shlex`](https://github.com/comex/rust-shlex) (`2.0.1`), plus Bash/POSIX.1-2024
+ANSI-C `$'...'` quoting and Microsoft Windows `CommandLineToArgvW` / UCRT support.
+
+## Capabilities & Scope
+
+- **POSIX Shell Splitting (`split.blood`):**
+  - Full IEEE Std 1003.1 §2.2 quoting semantics: ASCII delimiters (`' '`, `'\t'`, `'\n'`, optional `'\r'`), single quotes `'...'` (strictly literal), double quotes `"..."` (`\$`, `` \` ``, `\"`, `\\`, `\<LF>` escapes; other `\x` preserve `\`), unquoted backslash escaping & `\<LF>` line continuations, word-boundary `#` comments, and optional Bash ANSI-C `$'...'` decoding (`SplitOptions.bash()`).
+  - Arbitrary non-UTF-8 byte support (`split_bytes`, `split_bytes_shlex`, `WordIter`) mirroring `shlex::bytes`.
+  - Exact byte-offset error reporting (`ParseError.UnclosedSingleQuote`, `UnclosedDoubleQuote`, `TrailingBackslash`, `BufferTooSmall`, `InvalidUtf8`).
+  - Zero-allocation `@derive(Copy)` streaming cursor `WordIter` (`next_into(mut out)`), with automatic cursor rollback on `BufferTooSmall` for clean caller retry.
+- **POSIX Shell Quoting & Joining (`quote.blood`):**
+  - `quote` / `quote_into` / `join` — exact 1:1 parity with `shell-words 1.1.1` (minimal pass-through or `'...'` with `'\''`).
+  - `try_quote` / `try_quote_into` / `try_join` / `Quoter` — exact 1:1 parity with `shlex 2.0.1` (embedded `\0` NUL rejection with exact byte offset, chunked unquoted / single-quoted / double-quoted minimal quoting compatible with `bash`, `zsh`, `dash`, `ash`, `mksh`, `fish`, and Python `shlex`).
+  - `is_safe_unquoted` (`[A-Za-z0-9_@%+=:,./-]`), `is_shell_words_safe`, `is_shlex_safe`, and `QuoteStyle.PosixSafe`.
+- **Windows `CommandLineToArgvW` & ANSI-C `$'...'` (`extras.blood`):**
+  - Zero-allocation `@derive(Copy)` `WindowsWordIter` (`new` & `with_argv0_rules`), `split_windows`, `split_windows_argv0`, `quote_windows_into`, `quote_windows`, and `join_windows` implementing exact MSVC UCRT `2N` / `2N+1` backslash-quote rules and `""` inside quotes.
+  - Zero-allocation `quote_ansi_c_into`, `quote_ansi_c`, `quote_ansi_c_bytes`, and `quote_ansi_c_minimal` emitting `$'...'` with `\n`, `\r`, `\t`, `\a`, `\b`, `\v`, `\f`, `\e`, `\'`, `\\`, `\xHH`, `\uHHHH`, and `\UHHHHHHHH`.
+
+## Design Highlights
+
+- **Pure & freestanding:** `caps: []`, `0 unsafe`, `0 extern service`, zero external dependencies (`std` only), zero I/O — compiles identically on native LLVM, BIR VM, and freestanding `wasm32-unknown-unknown` (`0` host imports).
+- **Proven zero-allocation hot paths:** `WordIter.next_into`, `count_words`, `quote_into`, `try_quote_into`, `quote_into_with`, `quoted_len`, `is_safe_unquoted`, `WindowsWordIter.next_into`, `quote_windows_into`, and `quote_ansi_c_into` all execute with **0 heap allocations** — verified via `@budget(max_heap_allocs: 0)` in the Blood BIR VM.
+- **Property-tested & fuzz-hardened:** `std.Tape` round-trip proofs (`split(join(args)) == args`, `split_shlex(try_join(args)) == args`, `split_bytes_shlex(try_join_bytes(args)) == args`, `split_windows(join_windows(args)) == args`, `split_with(quote_ansi_c(s), SplitOptions.bash()) == [s]`) plus zero-trap arbitrary-byte fuzzing.
+
+## Installation
+
+Add `shell_words` to your `package.blood`:
+
+```blood
+Package {
+    name: "my_cli_runner"
+    src: "."
+    deps: [
+        Dep { name: "shell_words", git: "https://github.com/Blood-Libs/shell-words", tag: "v0.1.0", caps: [] }
+    ]
+    caps: []
+}
+```
+
+## Quick Start
+
+### POSIX Split, Quote & Join
+
+```blood
+// Exact shell-words 1.1.1 parity
+let args: Vec<str> = shell_words.split("gcc -O3 -DMSG=\"hi \\\"world\\\"\" 'a b' # note")?
+let line: str = shell_words.join(args.view_of())
+
+// Exact shlex 2.0.1 parity (rejects trailing '\' and embedded '\0' NUL bytes)
+let sh_args: Vec<str> = shell_words.split_shlex("git commit -m \"fix: 'quote'\"")?
+let sh_line: str = shell_words.try_join(sh_args.view_of())?
+```
+
+### Zero-Allocation Streaming Split & Quote (`@budget(max_heap_allocs: 0)`)
+
+```blood
+let it: shell_words.WordIter = shell_words.WordIter.new(cmd_bytes)
+let wbuf: [u8; 512] = [0u8; 512]
+let qbuf: [u8; 1024] = [0u8; 1024]
+loop {
+    let .Some(wlen) = it.next_into(mut wbuf)? else { break }
+    let qlen: u64 = shell_words.quote_into(wbuf[0u64..wlen], mut qbuf)?
+    let _ = qbuf[0u64..qlen]
+}
+```
+
+### Windows `CommandLineToArgvW` & ANSI-C `$'...'`
+
+```blood
+let win_line: str = shell_words.join_windows(["cmd.exe", "C:\\Program Files\\", "say \"hi\""])
+let win_args: Vec<str> = shell_words.split_windows(win_line)?
+
+let ansi: str = shell_words.quote_ansi_c("line1\nline2\tcafé")
+// "$'line1\\nline2\\tcaf\\u00e9'"
+let decoded: Vec<str> = shell_words.split_with(ansi, shell_words.SplitOptions.bash())?
+```
+
+## Upstream Parity Matrix
+
+| Behavior | `SplitOptions.shell_words()` (`shell-words 1.1.1`) | `SplitOptions.shlex()` (`shlex 2.0.1`) | `SplitOptions.posix_crlf()` | `SplitOptions.bash()` |
+|---|---|---|---|---|
+| Delimiters | `' '`, `'\t'`, `'\n'` | `' '`, `'\t'`, `'\n'` | `' '`, `'\t'`, `'\n'`, `'\r'` | `' '`, `'\t'`, `'\n'` |
+| `#` comments at word start | Yes | Yes | Yes | Yes |
+| Trailing `\` at EOF | Literal `\` | `Err(TrailingBackslash)` | `Err(TrailingBackslash)` | `Err(TrailingBackslash)` |
+| Delimiter `\<LF>` | Discarded (POSIX §2.2.1) | Empty word `""` (`shlex` compat) | Discarded | Discarded |
+| ANSI-C `$'...'` | Literal `$` + `'...'` | Literal `$` + `'...'` | Literal `$` + `'...'` | Decoded |
+| Non-UTF-8 `[u8]` (`split_bytes*`) | Supported | Supported | Supported | Supported |
+
+## Verification
+
+```bash
+blood check
+blood lint
+blood test --engine vm
+blood test --engine native
+```
+
+## License
+
+MIT — see [`LICENSE`](LICENSE) and [`NOTICE.md`](NOTICE.md).

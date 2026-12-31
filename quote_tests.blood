@@ -1,0 +1,225 @@
+/// Comprehensive unit tests for POSIX shell quoting & joining (`shell-words 1.1.1`
+/// exact parity, `shlex 2.0.1` exact 25-case parity + NUL rejection, `PosixSafe`,
+/// Windows `quote_windows`/`join_windows`, and ANSI-C `quote_ansi_c`).
+namespace shell_words
+
+priv fn assert_str_vec_eq_q(actual: Vec<str>, expected: [str]) {
+    assert actual.len() == expected.len()
+    let i: u64 = 0u64
+    while i < expected.len() {
+        assert actual[i] == expected[i]
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. tmiasko/shell-words 1.1.1 Quote & Join Exact Parity
+// ---------------------------------------------------------------------------
+
+test "shell_words_quote_and_join_exact_parity" {
+    assert quote("") == "''"
+    assert quote("'") == "''\\'''"
+    assert quote("abc") == "abc"
+    assert quote("a \n  b") == "'a \n  b'"
+    assert quote("X'\nY") == "'X'\\''\nY'"
+    assert quote("~root") == "'~root'"
+    assert quote("foo=bar") == "'foo=bar'"
+    assert quote("100%") == "'100%'"
+    assert quote("/usr/local/bin/rustc") == "/usr/local/bin/rustc"
+
+    assert join(["a", "b", "c"]) == "a b c"
+    assert join([" ", "\u{24}", "\n"]) == "' ' '\u{24}' '\n'"
+    assert join([]) == ""
+}
+
+test "shell_words_join_split_identity_cases" {
+    let c0: [str; 1] = ["a"]
+    assert_str_vec_eq_q(split(join(c0))?, c0)
+
+    let c1: [str; 3] = ["python", "-c", "print('Hello world!')"]
+    assert_str_vec_eq_q(split(join(c1))?, c1)
+
+    let c2: [str; 3] = ["echo", " arg with spaces ", "arg ' with \" quotes"]
+    assert_str_vec_eq_q(split(join(c2))?, c2)
+
+    let c3: [str; 3] = ["even newlines are quoted correctly\n", "\n", "\n\n\t "]
+    assert_str_vec_eq_q(split(join(c3))?, c3)
+
+    let c4: [str; 2] = ["\u{24}", "`test`"]
+    assert_str_vec_eq_q(split(join(c4))?, c4)
+
+    let c5: [str; 2] = ["cat", "~user/log*"]
+    assert_str_vec_eq_q(split(join(c5))?, c5)
+
+    let c6: [str; 3] = ["test", "'a \"b", "\"X'"]
+    assert_str_vec_eq_q(split(join(c6))?, c6)
+
+    let c7: [str; 4] = ["empty", "", "", ""]
+    assert_str_vec_eq_q(split(join(c7))?, c7)
+}
+
+// ---------------------------------------------------------------------------
+// 2. comex/rust-shlex 2.0.1 Exact 25-Case Quoting & NUL Rejection Parity
+// ---------------------------------------------------------------------------
+
+test "shlex_try_quote_all_25_upstream_cases" {
+    assert try_quote("")? == "''"
+    assert try_quote("foobar")? == "foobar"
+    assert try_quote("foo bar")? == "'foo bar'"
+    assert try_quote("\"foo bar'\"")? == "\"\\\"foo bar'\\\"\""
+    assert try_quote("'foo bar'")? == "\"'foo bar'\""
+    assert try_quote("\"")? == "'\"'"
+    assert try_quote("\"'")? == "\"\\\"'\""
+    assert try_quote("hello!world")? == "'hello!world'"
+    assert try_quote("'hello!world")? == "\"'hello\"'!world'"
+    assert try_quote("'hello!")? == "\"'hello\"'!'"
+    assert try_quote("hello ^ world")? == "'hello ''^ world'"
+    assert try_quote("hello^")? == "hello'^'"
+    assert try_quote("!world'")? == "'!world'\"'\""
+    assert try_quote("{a, b}")? == "'{a, b}'"
+    assert try_quote("\n")? == "'\n'"
+    assert try_quote("^")? == "'^'"
+    assert try_quote("foo^bar")? == "foo'^bar'"
+    assert try_quote("\nx^")? == "'\nx''^'"
+    assert try_quote("\n^x")? == "'\n''^x'"
+    assert try_quote("\n ^x")? == "'\n ''^x'"
+    assert try_quote("{a,b}")? == "'{a,b}'"
+    assert try_quote("a,b")? == "'a,b'"
+    assert try_quote("a..b")? == "a..b"
+    assert try_quote("'\u{24}")? == "\"'\"'\u{24}'"
+    assert try_quote("\"^")? == "'\"''^'"
+
+    // Non-UTF-8 byte quoting parity (rust-shlex/src/bytes.rs doc test)
+    let raw: [u8; 5] = [0x61u8, 0x80u8, 0x62u8, 0x20u8, 0x63u8]
+    let exp: [u8; 7] = [0x27u8, 0x61u8, 0x80u8, 0x62u8, 0x20u8, 0x63u8, 0x27u8]
+    let qb: Vec<u8> = try_quote_bytes(raw)?
+    assert slice_eq(qb.view_of(), exp)
+}
+
+test "shlex_try_quote_and_try_join_nul_rejection" {
+    let r1: Result<str, QuoteError> = try try_quote("\0")
+    assert r1 == .Err(.NulByte { offset: 0u64 })
+
+    let r2: Result<str, QuoteError> = try try_quote("abc\0def")
+    assert r2 == .Err(.NulByte { offset: 3u64 })
+
+    let r3: Result<str, QuoteError> = try try_join(["ok", "\0"])
+    assert r3 == .Err(.NulByte { offset: 0u64 })
+
+    // Quoter.new().with_allow_nul(true) explicitly permits NUL bytes
+    let q_allow: Quoter = Quoter.new().with_allow_nul(true)
+    assert q_allow.quote("\0")? == "'\0'"
+    assert try_join(["git", "commit", "-m", "fix: a'b \"c\""])? == "git commit -m \"fix: a'b \\\"c\\\"\""
+}
+
+// ---------------------------------------------------------------------------
+// 3. Safe Predicates, PosixSafe & Zero-Alloc BufferTooSmall Sizing
+// ---------------------------------------------------------------------------
+
+test "safe_unquoted_predicates_and_posix_safe_style" {
+    assert !is_safe_unquoted("")
+    assert is_safe_unquoted("AZaz09_@%+=:,./-")
+    assert !is_safe_unquoted("hello world")
+    assert !is_safe_unquoted("a'b")
+    assert !is_safe_unquoted("foo\u{24}bar")
+
+    assert is_shell_words_safe("foo,bar")
+    assert !is_shell_words_safe("foo=bar")
+    assert !is_shlex_safe("foo,bar")
+    assert is_shlex_safe("foo+bar-0.1/2:3@4]5_")
+
+    let qp: Quoter = Quoter.posix_safe()
+    assert qp.quote("KEY=VALUE,100%")? == "KEY=VALUE,100%"
+    assert qp.quote("hello world")? == "'hello world'"
+    assert qp.quote("")? == "''"
+
+    // Exact BufferTooSmall needed sizing for quote_into and try_quote_into
+    let tiny: [u8; 3] = [0u8; 3]
+    let e_sw: Result<u64, QuoteError> = try quote_into("a'b", mut tiny)
+    assert e_sw == .Err(.BufferTooSmall { needed: 8u64, capacity: 3u64 })
+    assert quoted_len("a'b", Quoter.shell_words())? == 8u64
+
+    let e_sh: Result<u64, QuoteError> = try try_quote_into("foo bar", mut tiny)
+    assert e_sh == .Err(.BufferTooSmall { needed: 9u64, capacity: 3u64 })
+    assert quoted_len("foo bar", Quoter.new())? == 9u64
+}
+
+// ---------------------------------------------------------------------------
+// 4. Windows Quoting/Joining & ANSI-C $'...' Quoting
+// ---------------------------------------------------------------------------
+
+test "quote_windows_and_join_windows_roundtrip" {
+    assert quote_windows("") == "\"\""
+    assert quote_windows("simple") == "simple"
+    assert quote_windows("C:\\Windows\\System32") == "C:\\Windows\\System32"
+    assert quote_windows("hello world") == "\"hello world\""
+    assert quote_windows("a b\\") == "\"a b\\\\\""
+    assert quote_windows("a\"b") == "\"a\\\"b\""
+    assert quote_windows("a\\\"b") == "\"a\\\\\\\"b\""
+
+    let argv: [str; 7] = [
+        "cmd.exe",
+        "path with spaces\\",
+        "trailing\\\\",
+        "quote\"here",
+        "slash\\\"quote",
+        "",
+        "plain_flag=1",
+    ]
+    let joined: str = join_windows(argv)
+    assert_str_vec_eq_q(split_windows(joined)?, argv)
+}
+
+test "quote_ansi_c_escapes_and_bash_roundtrip" {
+    assert quote_ansi_c("") == "\u{24}''"
+    assert quote_ansi_c("hello") == "\u{24}'hello'"
+    assert quote_ansi_c("a\nb\rc\td") == "\u{24}'a\\nb\\rc\\td'"
+    assert quote_ansi_c("it's \\ here") == "\u{24}'it\\'s \\\\ here'"
+    assert quote_ansi_c("\u{7}\u{8}\u{b}\u{c}\u{1b}") == "\u{24}'\\a\\b\\v\\f\\e'"
+    assert quote_ansi_c("\u{0}\u{1}\u{1f}\u{7f}") == "\u{24}'\\x00\\x01\\x1f\\x7f'"
+    assert quote_ansi_c("café") == "\u{24}'caf\\u00e9'"
+    assert quote_ansi_c("🦉") == "\u{24}'\\U0001f989'"
+
+    assert quote_ansi_c_minimal("safe_arg-1.0") == "safe_arg-1.0"
+    assert quote_ansi_c_minimal("line1\nline2") == "\u{24}'line1\\nline2'"
+
+    // Invalid UTF-8 bytes escape as \xHH cleanly
+    let bad: [u8; 3] = [0x41u8, 0xFFu8, 0x80u8]
+    let qbad: Vec<u8> = quote_ansi_c_bytes(bad)
+    assert slice_eq(qbad.view_of(), "\u{24}'A\\xff\\x80'")
+
+    // Full roundtrip with SplitOptions.bash()
+    let sample: str = "line1\nline2\r\t'quote'\\slash \u{1} café 🦉"
+    let rt: Vec<str> = split_with(quote_ansi_c(sample), SplitOptions.bash())?
+    assert_str_vec_eq_q(rt, [sample])
+}
+
+test "quote_bytes_join_bytes_and_quoter_builder" {
+    let qb: Vec<u8> = quote_bytes("a'b c")
+    assert slice_eq(qb.view_of(), "'a'\\''b c'")
+
+    let words: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let w0: std.bytes.Bytes = std.bytes.Bytes.new()
+    w0.push_str("echo")
+    let w1: std.bytes.Bytes = std.bytes.Bytes.new()
+    w1.push_bytes([0x61u8, 0x80u8, 0x20u8, 0x62u8])
+    words.push(w0.into_vec())
+    words.push(w1.into_vec())
+
+    let jb_sw: Vec<u8> = join_bytes(words.view_of())
+    let back_sw: Vec<Vec<u8>> = split_bytes(jb_sw.view_of())?
+    assert back_sw.len() == 2u64
+    assert slice_eq(back_sw[0u64].view_of(), words[0u64].view_of())
+    assert slice_eq(back_sw[1u64].view_of(), words[1u64].view_of())
+
+    let jb_sh: Vec<u8> = try_join_bytes(words.view_of())?
+    let back_sh: Vec<Vec<u8>> = split_bytes_shlex(jb_sh.view_of())?
+    assert back_sh.len() == 2u64
+    assert slice_eq(back_sh[0u64].view_of(), words[0u64].view_of())
+    assert slice_eq(back_sh[1u64].view_of(), words[1u64].view_of())
+
+    let q_custom: Quoter = Quoter.new().with_style(.PosixSafe).with_allow_nul(true)
+    assert q_custom.quote("a=b,c%1")? == "a=b,c%1"
+    assert q_custom.quote("\0")? == "'\0'"
+}
+

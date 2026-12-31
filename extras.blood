@@ -1,0 +1,511 @@
+/// Windows `CommandLineToArgvW` / MSVC CRT argument splitting & quoting (`2N` / `2N+1`
+/// backslash-quote rules) and POSIX.1-2024 / Bash ANSI-C `$'...'` quoting.
+///
+/// `WindowsWordIter.next_into`, `quote_windows_into`, `is_windows_safe`, and
+/// `quote_ansi_c_into` perform **0 heap allocations** (proven by `@budget(max_heap_allocs: 0)`).
+namespace shell_words
+
+// ---------------------------------------------------------------------------
+// 1. Windows CommandLineToArgvW / MSVC CRT Splitting (Zero-Alloc Cursor)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation streaming cursor implementing Windows `CommandLineToArgvW` /
+/// MSVC UCRT argument splitting (`2N` backslashes before `"` emit `N` backslashes
+/// and toggle quoting; `2N+1` emit `N` backslashes plus literal `"`; `""` inside
+/// quotes emits literal `"`).
+@derive(Copy)
+pub struct WindowsWordIter {
+    priv input: [u8]
+    priv pos: u64
+    priv argv0_rules: bool
+    priv first_done: bool
+}
+
+/// Create a `WindowsWordIter` applying standard MSVC `2N` / `2N+1` argument rules
+/// to every word (exact inverse of `join_windows`).
+@inline
+pub fn WindowsWordIter.new(input: [u8]) -> WindowsWordIter {
+    WindowsWordIter {
+        input,
+        pos: 0u64,
+        argv0_rules: false,
+        first_done: false,
+    }
+}
+
+/// Create a `WindowsWordIter` with full `CommandLineToArgvW` `argv[0]` rules
+/// (the first executable token treats backslashes literally and only toggles quotes).
+@inline
+pub fn WindowsWordIter.with_argv0_rules(input: [u8]) -> WindowsWordIter {
+    WindowsWordIter {
+        input,
+        pos: 0u64,
+        argv0_rules: true,
+        first_done: false,
+    }
+}
+
+/// Current byte offset in the input slice.
+@inline
+pub fn WindowsWordIter.position(it: WindowsWordIter) -> u64 {
+    it.pos
+}
+
+/// Unconsumed tail of the input slice.
+@inline
+pub fn WindowsWordIter.remaining(it: WindowsWordIter) -> [u8] {
+    it.input[it.pos..it.input.len()]
+}
+
+@inline(always)
+priv fn win_emit(mut out: [u8], cap: u64, mut written: u64, b: u8) {
+    if written < cap {
+        out[written] = b
+    }
+    written += 1u64
+}
+
+/// Decode the next Windows command-line argument into `out` with **0 heap allocations**.
+///
+/// Restores cursor state before failing with `ParseError.BufferTooSmall` if `out` is too small.
+pub fn WindowsWordIter.next_into(
+    mut it: WindowsWordIter,
+    mut out: [u8],
+) -> Option<u64> fails { ParseError } {
+    let n: u64 = it.input.len()
+    // Skip Windows whitespace delimiters (' ' and '\t' only).
+    while it.pos < n {
+        let b: u8 = it.input[it.pos]
+        if b == 0x20u8 || b == 0x09u8 {
+            it.pos += 1u64
+        } else {
+            break
+        }
+    }
+    if it.pos >= n {
+        return .None
+    }
+
+    let saved_pos: u64 = it.pos
+    let saved_first: bool = it.first_done
+    let cap: u64 = out.len()
+    let written: u64 = 0u64
+
+    if it.argv0_rules && !it.first_done {
+        // CommandLineToArgvW argv[0] rule: backslashes are literal; quotes toggle in_quote.
+        let in_quote: bool = false
+        while it.pos < n {
+            let b: u8 = it.input[it.pos]
+            if b == 0x22u8 {
+                in_quote = !in_quote
+                it.pos += 1u64
+            } else if !in_quote && (b == 0x20u8 || b == 0x09u8) {
+                break
+            } else {
+                win_emit(mut out, cap, mut written, b)
+                it.pos += 1u64
+            }
+        }
+        it.first_done = true
+    } else {
+        // Standard MSVC UCRT 2N / 2N+1 backslash + quote rule.
+        let in_quote: bool = false
+        while it.pos < n {
+            let b: u8 = it.input[it.pos]
+            if !in_quote && (b == 0x20u8 || b == 0x09u8) {
+                break
+            }
+            if b == 0x5Cu8 {
+                // Count run of consecutive backslashes.
+                let bs: u64 = 0u64
+                while it.pos < n && it.input[it.pos] == 0x5Cu8 {
+                    bs += 1u64
+                    it.pos += 1u64
+                }
+                if it.pos < n && it.input[it.pos] == 0x22u8 {
+                    // Followed by '"': emit floor(bs / 2) backslashes.
+                    let half: u64 = bs / 2u64
+                    let k: u64 = 0u64
+                    while k < half {
+                        win_emit(mut out, cap, mut written, 0x5Cu8)
+                        k += 1u64
+                    }
+                    it.pos += 1u64
+                    if (bs & 1u64) == 1u64 {
+                        // 2N + 1 backslashes: literal '"' without toggling in_quote.
+                        win_emit(mut out, cap, mut written, 0x22u8)
+                    } else if in_quote && it.pos < n && it.input[it.pos] == 0x22u8 {
+                        // 2N backslashes + '""' inside quotes: literal '"' (MSVC 2008+ UCRT).
+                        win_emit(mut out, cap, mut written, 0x22u8)
+                        it.pos += 1u64
+                    } else {
+                        // 2N backslashes + '"': toggle quoting state.
+                        in_quote = !in_quote
+                    }
+                } else {
+                    // Not followed by '"': emit all backslashes literally.
+                    let k: u64 = 0u64
+                    while k < bs {
+                        win_emit(mut out, cap, mut written, 0x5Cu8)
+                        k += 1u64
+                    }
+                }
+            } else if b == 0x22u8 {
+                it.pos += 1u64
+                if in_quote && it.pos < n && it.input[it.pos] == 0x22u8 {
+                    // Escaped '""' inside quotes emits a single literal '"'.
+                    win_emit(mut out, cap, mut written, 0x22u8)
+                    it.pos += 1u64
+                } else {
+                    in_quote = !in_quote
+                }
+            } else {
+                win_emit(mut out, cap, mut written, b)
+                it.pos += 1u64
+            }
+        }
+        it.first_done = true
+    }
+
+    if written > cap {
+        it.pos = saved_pos
+        it.first_done = saved_first
+        fail .BufferTooSmall { needed: written, capacity: cap }
+    }
+    .Some(written)
+}
+
+priv fn win_iter_next_buf(mut it: WindowsWordIter) -> Option<std.bytes.Bytes> fails { ParseError } {
+    let stack: [u8; 256] = [0u8; 256]
+    let res: Result<Option<u64>, ParseError> = try it.next_into(mut stack)
+    match res {
+        .Ok(.None) => .None,
+        .Ok(.Some(len)) => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+            out.push_bytes(stack[0u64..len])
+            .Some(move out)
+        }
+        .Err(.BufferTooSmall { needed, .. }) => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(needed)
+            let dst: [u8] = out.slice_mut(0u64, needed)
+            let _ = it.next_into(mut dst)?
+            .Some(move out)
+        }
+        .Err(.UnclosedSingleQuote { offset }) => fail .UnclosedSingleQuote { offset },
+        .Err(.UnclosedDoubleQuote { offset }) => fail .UnclosedDoubleQuote { offset },
+        .Err(.TrailingBackslash { offset }) => fail .TrailingBackslash { offset },
+        .Err(.InvalidUtf8 { offset }) => fail .InvalidUtf8 { offset },
+    }
+}
+
+/// Split a Windows command line into UTF-8 arguments using MSVC `2N` / `2N+1` rules.
+pub fn split_windows(s: str) -> Vec<str> fails { ParseError } {
+    let it: WindowsWordIter = WindowsWordIter.new(s)
+    let words: Vec<str> = Vec.new<str>()
+    loop {
+        let .Some(buf) = win_iter_next_buf(mut it)? else { break }
+        let w: str = buf.into_str() catch {
+            std.Malformed { at } => fail .InvalidUtf8 { offset: at },
+        }
+        words.push(w)
+    }
+    words
+}
+
+/// Split a Windows command line applying `CommandLineToArgvW` `argv[0]` rules to the
+/// first argument and standard `2N` / `2N+1` rules to subsequent arguments.
+pub fn split_windows_argv0(s: str) -> Vec<str> fails { ParseError } {
+    let it: WindowsWordIter = WindowsWordIter.with_argv0_rules(s)
+    let words: Vec<str> = Vec.new<str>()
+    loop {
+        let .Some(buf) = win_iter_next_buf(mut it)? else { break }
+        let w: str = buf.into_str() catch {
+            std.Malformed { at } => fail .InvalidUtf8 { offset: at },
+        }
+        words.push(w)
+    }
+    words
+}
+
+/// Split raw bytes into Windows arguments using MSVC `2N` / `2N+1` rules.
+pub fn split_windows_bytes(b: [u8]) -> Vec<Vec<u8>> fails { ParseError } {
+    let it: WindowsWordIter = WindowsWordIter.new(b)
+    let words: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    loop {
+        let .Some(buf) = win_iter_next_buf(mut it)? else { break }
+        words.push(buf.into_vec())
+    }
+    words
+}
+
+// ---------------------------------------------------------------------------
+// 2. Windows CommandLineToArgvW / MSVC CRT Quoting (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// True if `s` is non-empty and requires no quoting for Windows `CommandLineToArgvW`.
+@inline
+pub fn is_windows_safe(s: [u8]) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s[i]
+        if b == 0x20u8 || b == 0x09u8 || b == 0x22u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Quote a single Windows argument into `out` following exact MSVC/Windows `2N` / `2N+1`
+/// backslash-escaping rules, with **0 heap allocations**.
+pub fn quote_windows_into(s: [u8], mut out: [u8]) -> u64 fails { QuoteError } {
+    let n: u64 = s.len()
+    let cap: u64 = out.len()
+    if is_windows_safe(s) {
+        if cap < n {
+            fail .BufferTooSmall { needed: n, capacity: cap }
+        }
+        let _ = std.slice.copy_bytes(mut out[0u64..n], s)
+        return n
+    }
+
+    let written: u64 = 0u64
+    win_emit(mut out, cap, mut written, 0x22u8)
+    let bs: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s[i]
+        if b == 0x5Cu8 {
+            bs += 1u64
+        } else if b == 0x22u8 {
+            // Emit 2*bs + 1 backslashes then '"'.
+            let cnt: u64 = bs * 2u64 + 1u64
+            let k: u64 = 0u64
+            while k < cnt {
+                win_emit(mut out, cap, mut written, 0x5Cu8)
+                k += 1u64
+            }
+            win_emit(mut out, cap, mut written, 0x22u8)
+            bs = 0u64
+        } else {
+            let k: u64 = 0u64
+            while k < bs {
+                win_emit(mut out, cap, mut written, 0x5Cu8)
+                k += 1u64
+            }
+            win_emit(mut out, cap, mut written, b)
+            bs = 0u64
+        }
+        i += 1u64
+    }
+    // Emit 2*bs trailing backslashes before closing '"'.
+    let tail_bs: u64 = bs * 2u64
+    let tk: u64 = 0u64
+    while tk < tail_bs {
+        win_emit(mut out, cap, mut written, 0x5Cu8)
+        tk += 1u64
+    }
+    win_emit(mut out, cap, mut written, 0x22u8)
+
+    if written > cap {
+        fail .BufferTooSmall { needed: written, capacity: cap }
+    }
+    written
+}
+
+/// Exact byte length of `quote_windows_into(s)` with **0 heap allocations**.
+pub fn quoted_windows_len(s: [u8]) -> u64 {
+    let empty: [u8; 0] = []
+    let r: Result<u64, QuoteError> = try quote_windows_into(s, mut empty)
+    match r {
+        .Ok(len) => len,
+        .Err(.BufferTooSmall { needed, .. }) => needed,
+        .Err(.NulByte { .. }) => 0u64,
+    }
+}
+
+/// Quote a UTF-8 argument for Windows `CommandLineToArgvW` / MSVC CRT.
+pub fn quote_windows(s: str) -> str {
+    let need: u64 = quoted_windows_len(s)
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(need)
+    let dst: [u8] = out.slice_mut(0u64, need)
+    let _ = quote_windows_into(s, mut dst) catch {
+        QuoteError.BufferTooSmall { .. } | QuoteError.NulByte { .. } => 0u64,
+    }
+    out.into_str_lossy()
+}
+
+/// Join UTF-8 arguments into a single Windows command line using `quote_windows`.
+pub fn join_windows(words: [str]) -> str {
+    let n: u64 = words.len()
+    if n == 0u64 {
+        return ""
+    }
+    let total: u64 = n - 1u64
+    let i: u64 = 0u64
+    while i < n {
+        total += quoted_windows_len(words[i])
+        i += 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(total)
+    let dst: [u8] = out.slice_mut(0u64, total)
+    let pos: u64 = 0u64
+    let j: u64 = 0u64
+    while j < n {
+        if j > 0u64 {
+            dst[pos] = 0x20u8
+            pos += 1u64
+        }
+        let wlen: u64 = quote_windows_into(words[j], mut dst[pos..total]) catch {
+            QuoteError.BufferTooSmall { .. } | QuoteError.NulByte { .. } => 0u64,
+        }
+        pos += wlen
+        j += 1u64
+    }
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// 3. ANSI-C $'...' Quoting (POSIX.1-2024 / Bash / Zsh / Ksh93, Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Format `s` as an ANSI-C `$'...'` literal into `out` with **0 heap allocations**.
+///
+/// Emits `\a`, `\b`, `\t`, `\n`, `\v`, `\f`, `\r`, `\e`, `\'`, `\\` for standard escapes,
+/// `\xHH` for other ASCII control bytes or invalid UTF-8 bytes, `\uHHHH` for BMP non-ASCII
+/// scalars, and `\UHHHHHHHH` for supplementary Unicode scalars (`> U+FFFF`).
+pub fn quote_ansi_c_into(s: [u8], mut out: [u8]) -> u64 fails { QuoteError } {
+    let n: u64 = s.len()
+    let cap: u64 = out.len()
+    let w: u64 = 0u64
+
+    win_emit(mut out, cap, mut w, 0x24u8) // '$'
+    win_emit(mut out, cap, mut w, 0x27u8) // '\''
+
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s[i]
+        if b < 0x80u8 {
+            if b == 0x07u8 {
+                win_emit(mut out, cap, mut w, 0x5Cu8)
+                win_emit(mut out, cap, mut w, 97u8) // \a
+            } else if b == 0x08u8 {
+                win_emit(mut out, cap, mut w, 0x5Cu8)
+                win_emit(mut out, cap, mut w, 98u8) // \b
+            } else if b == 0x09u8 {
+                win_emit(mut out, cap, mut w, 0x5Cu8)
+                win_emit(mut out, cap, mut w, 116u8) // \t
+            } else if b == 0x0Au8 {
+                win_emit(mut out, cap, mut w, 0x5Cu8)
+                win_emit(mut out, cap, mut w, 110u8) // \n
+            } else if b == 0x0Bu8 {
+                win_emit(mut out, cap, mut w, 0x5Cu8)
+                win_emit(mut out, cap, mut w, 118u8) // \v
+            } else if b == 0x0Cu8 {
+                win_emit(mut out, cap, mut w, 0x5Cu8)
+                win_emit(mut out, cap, mut w, 102u8) // \f
+            } else if b == 0x0Du8 {
+                win_emit(mut out, cap, mut w, 0x5Cu8)
+                win_emit(mut out, cap, mut w, 114u8) // \r
+            } else if b == 0x1Bu8 {
+                win_emit(mut out, cap, mut w, 0x5Cu8)
+                win_emit(mut out, cap, mut w, 101u8) // \e
+            } else if b == 0x27u8 || b == 0x5Cu8 {
+                win_emit(mut out, cap, mut w, 0x5Cu8)
+                win_emit(mut out, cap, mut w, b)
+            } else if b >= 0x20u8 && b <= 0x7Eu8 {
+                win_emit(mut out, cap, mut w, b)
+            } else {
+                // \xHH for control bytes (< 0x20 or 0x7F)
+                win_emit(mut out, cap, mut w, 0x5Cu8)
+                win_emit(mut out, cap, mut w, 120u8) // 'x'
+                win_emit(mut out, cap, mut w, hex_digit_lower(b >> 4u8))
+                win_emit(mut out, cap, mut w, hex_digit_lower(b & 0x0Fu8))
+            }
+            i += 1u64
+        } else {
+            let (cp, step): (u32, u64) = decode_utf8_scalar_at(s, i)
+            if cp == INVALID_UTF8_SCALAR {
+                win_emit(mut out, cap, mut w, 0x5Cu8)
+                win_emit(mut out, cap, mut w, 120u8) // 'x'
+                win_emit(mut out, cap, mut w, hex_digit_lower(b >> 4u8))
+                win_emit(mut out, cap, mut w, hex_digit_lower(b & 0x0Fu8))
+                i += 1u64
+            } else if cp <= 0xFFFFu32 {
+                // \uHHHH
+                win_emit(mut out, cap, mut w, 0x5Cu8)
+                win_emit(mut out, cap, mut w, 117u8) // 'u'
+                win_emit(mut out, cap, mut w, hex_digit_lower(((cp >> 12u32) & 0xFu32).to_u8()))
+                win_emit(mut out, cap, mut w, hex_digit_lower(((cp >> 8u32) & 0xFu32).to_u8()))
+                win_emit(mut out, cap, mut w, hex_digit_lower(((cp >> 4u32) & 0xFu32).to_u8()))
+                win_emit(mut out, cap, mut w, hex_digit_lower((cp & 0xFu32).to_u8()))
+                i += step
+            } else {
+                // \UHHHHHHHH
+                win_emit(mut out, cap, mut w, 0x5Cu8)
+                win_emit(mut out, cap, mut w, 85u8) // 'U'
+                win_emit(mut out, cap, mut w, hex_digit_lower(((cp >> 28u32) & 0xFu32).to_u8()))
+                win_emit(mut out, cap, mut w, hex_digit_lower(((cp >> 24u32) & 0xFu32).to_u8()))
+                win_emit(mut out, cap, mut w, hex_digit_lower(((cp >> 20u32) & 0xFu32).to_u8()))
+                win_emit(mut out, cap, mut w, hex_digit_lower(((cp >> 16u32) & 0xFu32).to_u8()))
+                win_emit(mut out, cap, mut w, hex_digit_lower(((cp >> 12u32) & 0xFu32).to_u8()))
+                win_emit(mut out, cap, mut w, hex_digit_lower(((cp >> 8u32) & 0xFu32).to_u8()))
+                win_emit(mut out, cap, mut w, hex_digit_lower(((cp >> 4u32) & 0xFu32).to_u8()))
+                win_emit(mut out, cap, mut w, hex_digit_lower((cp & 0xFu32).to_u8()))
+                i += step
+            }
+        }
+    }
+
+    win_emit(mut out, cap, mut w, 0x27u8) // '\''
+    if w > cap {
+        fail .BufferTooSmall { needed: w, capacity: cap }
+    }
+    w
+}
+
+/// Exact byte length of `quote_ansi_c_into(s)` with **0 heap allocations**.
+pub fn quoted_ansi_c_len(s: [u8]) -> u64 {
+    let empty: [u8; 0] = []
+    let r: Result<u64, QuoteError> = try quote_ansi_c_into(s, mut empty)
+    match r {
+        .Ok(len) => len,
+        .Err(.BufferTooSmall { needed, .. }) => needed,
+        .Err(.NulByte { .. }) => 0u64,
+    }
+}
+
+/// Format a UTF-8 string as an ANSI-C `$'...'` literal.
+pub fn quote_ansi_c(s: str) -> str {
+    let need: u64 = quoted_ansi_c_len(s)
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(need)
+    let dst: [u8] = out.slice_mut(0u64, need)
+    let _ = quote_ansi_c_into(s, mut dst) catch {
+        QuoteError.BufferTooSmall { .. } | QuoteError.NulByte { .. } => 0u64,
+    }
+    out.into_str_lossy()
+}
+
+/// Format arbitrary bytes (including non-UTF-8 sequences via `\xHH`) as an ANSI-C `$'...'` literal.
+pub fn quote_ansi_c_bytes(s: [u8]) -> Vec<u8> {
+    let need: u64 = quoted_ansi_c_len(s)
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(need)
+    let dst: [u8] = out.slice_mut(0u64, need)
+    let _ = quote_ansi_c_into(s, mut dst) catch {
+        QuoteError.BufferTooSmall { .. } | QuoteError.NulByte { .. } => 0u64,
+    }
+    out.into_vec()
+}
+
+/// Return `s` unquoted if `is_safe_unquoted(s)`, otherwise format as `$'...'`.
+pub fn quote_ansi_c_minimal(s: str) -> str {
+    if is_safe_unquoted(s) {
+        s.clone()
+    } else {
+        quote_ansi_c(s)
+    }
+}

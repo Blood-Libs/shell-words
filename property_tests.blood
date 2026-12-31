@@ -1,0 +1,311 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across `WordIter.next_into`,
+/// `quote_into`, `try_quote_into`, `is_safe_unquoted`, `WindowsWordIter.next_into`,
+/// `quote_windows_into`, and `quote_ansi_c_into`, plus `std.Tape` round-trip property
+/// suites and arbitrary-byte zero-trap fuzz tests.
+namespace shell_words
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_posix_pipeline(line: [u8], opts: SplitOptions, quoter: Quoter) -> u64 fails { ParseError, QuoteError } {
+    let it: WordIter = WordIter.with_options(line, opts)
+    let wbuf: [u8; 512] = [0u8; 512]
+    let qbuf: [u8; 1024] = [0u8; 1024]
+    let acc: u64 = 0u64
+    let safe_hits: u64 = 0u64
+    loop {
+        let .Some(wlen) = it.next_into(mut wbuf)? else { break }
+        let word: [u8] = wbuf[0u64..wlen]
+        if is_safe_unquoted(word) {
+            safe_hits += 1u64
+        }
+        let qlen: u64 = quote_into_with(word, quoter, mut qbuf)?
+        let i: u64 = 0u64
+        while i < qlen {
+            acc = (acc * 131u64) ^ qbuf[i].to_u64()
+            i += 1u64
+        }
+        acc = acc ^ wlen ^ qlen
+    }
+    acc ^ safe_hits ^ count_words(line, opts)?
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_windows_and_ansi_c(line: [u8]) -> u64 fails { ParseError, QuoteError } {
+    let it: WindowsWordIter = WindowsWordIter.new(line)
+    let wbuf: [u8; 512] = [0u8; 512]
+    let qbuf: [u8; 1024] = [0u8; 1024]
+    let abuf: [u8; 2048] = [0u8; 2048]
+    let acc: u64 = 0u64
+    loop {
+        let .Some(wlen) = it.next_into(mut wbuf)? else { break }
+        let word: [u8] = wbuf[0u64..wlen]
+        let qlen: u64 = quote_windows_into(word, mut qbuf)?
+        let alen: u64 = quote_ansi_c_into(word, mut abuf)?
+        acc = acc ^ wlen ^ qlen ^ alen
+        if qlen > 0u64 {
+            acc = acc ^ qbuf[0u64].to_u64()
+        }
+        if alen > 0u64 {
+            acc = acc ^ abuf[0u64].to_u64()
+        }
+    }
+    acc
+}
+
+test "budget_zero_alloc_word_iter_quote_into_and_safe_check" {
+    let cmd: str = "gcc -O3 -DFOO=\"bar\\ baz \\\"q\\\"\" 'single \\ path' 'it'\\''s' --out=/tmp/a.out '' # comment\n"
+    let s1: u64 = zero_alloc_posix_pipeline(cmd, SplitOptions.shell_words(), Quoter.shell_words())?
+    let s2: u64 = zero_alloc_posix_pipeline(cmd, SplitOptions.shlex(), Quoter.new())?
+    let s3: u64 = zero_alloc_posix_pipeline(cmd, SplitOptions.posix_crlf(), Quoter.posix_safe())?
+    assert s1 != 0u64
+    assert s2 != 0u64
+    assert s3 != 0u64
+
+    let bash_cmd: str = "echo \u{24}'hello\\nworld\\t\\u00e9' 'a b' \"c\\d\""
+    let s4: u64 = zero_alloc_posix_pipeline(bash_cmd, SplitOptions.bash(), Quoter.new())?
+    assert s4 != 0u64
+}
+
+test "budget_zero_alloc_windows_cursor_and_ansi_c_quoter" {
+    let wcmd: str = "\"C:\\Program Files\\LLVM\\bin\\clang.exe\" -DMSG=\"hello \\\"world\\\"\\\\\" a\\\\\\b \"\""
+    let score: u64 = zero_alloc_windows_and_ansi_c(wcmd)?
+    assert score != 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property Round-Trip & Zero-Trap Fuzz Tests
+// ---------------------------------------------------------------------------
+
+priv fn draw_shell_str(mut t: std.Tape, max_len: u64, allow_nul: bool) -> str {
+    let alphabet: [u8; 40] = [
+        97u8, 98u8, 122u8, 65u8, 48u8, 95u8, 45u8, 46u8, 47u8, 58u8,
+        64u8, 43u8, 61u8, 44u8, 37u8, 32u8, 9u8, 10u8, 13u8, 39u8,
+        34u8, 92u8, 36u8, 96u8, 33u8, 94u8, 35u8, 126u8, 42u8, 63u8,
+        91u8, 93u8, 123u8, 125u8, 124u8, 38u8, 59u8, 60u8, 62u8, 1u8,
+    ]
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        let pick: u64 = t.pick(44u64)
+        if pick < 40u64 {
+            out.push_byte(alphabet[pick])
+        } else if pick == 40u64 {
+            // 2-byte UTF-8 'é' (U+00E9)
+            out.push_byte(0xC3u8)
+            out.push_byte(0xA9u8)
+        } else if pick == 41u64 {
+            // 3-byte UTF-8 '☃' (U+2603)
+            out.push_byte(0xE2u8)
+            out.push_byte(0x98u8)
+            out.push_byte(0x83u8)
+        } else if pick == 42u64 {
+            // 4-byte UTF-8 '🦉' (U+1F989)
+            out.push_byte(0xF0u8)
+            out.push_byte(0x9Fu8)
+            out.push_byte(0xA6u8)
+            out.push_byte(0x89u8)
+        } else if allow_nul {
+            out.push_byte(0x00u8)
+        } else {
+            out.push_byte(0x7Fu8)
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn draw_raw_bytes(mut t: std.Tape, max_len: u64, forbid_nul: bool) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = if forbid_nul {
+            (1u64 + t.pick(255u64)).to_u8()
+        } else {
+            t.pick(256u64).to_u8()
+        }
+        out.push(b)
+        i += 1u64
+    }
+    out
+}
+
+test "prop_posix_shell_words_and_shlex_join_split_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let argc: u64 = t.pick(7u64)
+        let args: Vec<str> = Vec.with_capacity<str>(argc)
+        let i: u64 = 0u64
+        while i < argc {
+            args.push(draw_shell_str(mut t, 18u64, false))
+            i += 1u64
+        }
+
+        // 1. shell-words join -> split roundtrip
+        let joined_sw: str = join(args.view_of())
+        let back_sw: Vec<str> = split(joined_sw)?
+        assert back_sw.len() == args.len()
+        let j: u64 = 0u64
+        while j < args.len() {
+            assert back_sw[j] == args[j]
+            j += 1u64
+        }
+
+        // 2. shlex try_join -> split_shlex AND split roundtrip
+        let joined_sh: str = try_join(args.view_of())?
+        let back_sh: Vec<str> = split_shlex(joined_sh)?
+        assert back_sh.len() == args.len()
+        let back_cross: Vec<str> = split(joined_sh)?
+        assert back_cross.len() == args.len()
+        let k: u64 = 0u64
+        while k < args.len() {
+            assert back_sh[k] == args[k]
+            assert back_cross[k] == args[k]
+            k += 1u64
+        }
+    }
+}
+
+test "prop_shlex_raw_bytes_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let argc: u64 = t.pick(6u64)
+        let args: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(argc)
+        let i: u64 = 0u64
+        while i < argc {
+            args.push(draw_raw_bytes(mut t, 16u64, true))
+            i += 1u64
+        }
+        let joined: Vec<u8> = try_join_bytes(args.view_of())?
+        let back: Vec<Vec<u8>> = split_bytes_shlex(joined.view_of())?
+        assert back.len() == args.len()
+        let j: u64 = 0u64
+        while j < args.len() {
+            assert slice_eq(back[j].view_of(), args[j].view_of())
+            j += 1u64
+        }
+    }
+}
+
+test "prop_windows_and_ansi_c_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let argc: u64 = t.pick(6u64)
+        let args: Vec<str> = Vec.with_capacity<str>(argc)
+        let i: u64 = 0u64
+        while i < argc {
+            let s: str = draw_shell_str(mut t, 16u64, false)
+            // Verify ANSI-C $'...' single-word roundtrip on every generated string
+            let ac: str = quote_ansi_c(s)
+            let ac_back: Vec<str> = split_with(ac, SplitOptions.bash())?
+            assert ac_back.len() == 1u64
+            assert ac_back[0u64] == s
+            args.push(s)
+            i += 1u64
+        }
+
+        // Verify Windows join_windows -> split_windows roundtrip
+        let joined_w: str = join_windows(args.view_of())
+        let back_w: Vec<str> = split_windows(joined_w)?
+        assert back_w.len() == args.len()
+        let j: u64 = 0u64
+        while j < args.len() {
+            assert back_w[j] == args[j]
+            j += 1u64
+        }
+    }
+}
+
+test "prop_fuzz_arbitrary_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let qbuf: [u8; 512] = [0u8; 512]
+    let wbuf: [u8; 128] = [0u8; 128]
+    let checked: u64 = 0u64
+    for _ in 0u64..24u64 {
+        let raw: Vec<u8> = draw_raw_bytes(mut t, 48u64, false)
+        let slice: [u8] = raw.view_of()
+
+        // 1. WordIter in all 4 presets must never trap
+        let opts_arr: [SplitOptions; 4] = [
+            SplitOptions.shell_words(),
+            SplitOptions.shlex(),
+            SplitOptions.posix_crlf(),
+            SplitOptions.bash(),
+        ]
+        let oi: u64 = 0u64
+        while oi < 4u64 {
+            let it: WordIter = WordIter.with_options(slice, opts_arr[oi])
+            let steps: u64 = 0u64
+            while steps < 64u64 {
+                let r: Result<Option<u64>, ParseError> = try it.next_into(mut wbuf)
+                match r {
+                    .Ok(.Some(_)) => { steps += 1u64 }
+                    .Ok(.None) => break,
+                    .Err(_) => break,
+                }
+            }
+            let _ = try count_words(slice, opts_arr[oi])
+            oi += 1u64
+        }
+
+        // 2. WindowsWordIter in both modes must never trap
+        let wit1: WindowsWordIter = WindowsWordIter.new(slice)
+        loop {
+            let r: Result<Option<u64>, ParseError> = try wit1.next_into(mut wbuf)
+            match r {
+                .Ok(.Some(_)) => {}
+                .Ok(.None) => break,
+                .Err(_) => break,
+            }
+        }
+        let wit2: WindowsWordIter = WindowsWordIter.with_argv0_rules(slice)
+        loop {
+            let r: Result<Option<u64>, ParseError> = try wit2.next_into(mut wbuf)
+            match r {
+                .Ok(.Some(_)) => {}
+                .Ok(.None) => break,
+                .Err(_) => break,
+            }
+        }
+
+        // 3. All zero-alloc quoters must agree with their length estimators on every outcome
+        let exp_sw: u64 = quoted_len(slice, Quoter.shell_words())?
+        let r_sw: Result<u64, QuoteError> = try quote_into(slice, mut qbuf)
+        match r_sw {
+            .Ok(wlen) => { assert wlen == exp_sw }
+            .Err(.BufferTooSmall { needed, .. }) => { assert needed == exp_sw }
+            .Err(.NulByte { .. }) => { assert false }
+        }
+
+        let r_sh: Result<u64, QuoteError> = try try_quote_into(slice, mut qbuf)
+        match r_sh {
+            .Ok(wlen) => { assert wlen == quoted_len(slice, Quoter.new())? }
+            .Err(.BufferTooSmall { needed, .. }) => { assert needed == quoted_len(slice, Quoter.new())? }
+            .Err(.NulByte { offset }) => { assert slice[offset] == 0u8 }
+        }
+
+        let exp_win: u64 = quoted_windows_len(slice)
+        let r_win: Result<u64, QuoteError> = try quote_windows_into(slice, mut qbuf)
+        match r_win {
+            .Ok(wlen) => { assert wlen == exp_win }
+            .Err(.BufferTooSmall { needed, .. }) => { assert needed == exp_win }
+            .Err(.NulByte { .. }) => { assert false }
+        }
+
+        let exp_ac: u64 = quoted_ansi_c_len(slice)
+        let r_ac: Result<u64, QuoteError> = try quote_ansi_c_into(slice, mut qbuf)
+        match r_ac {
+            .Ok(wlen) => { assert wlen == exp_ac }
+            .Err(.BufferTooSmall { needed, .. }) => { assert needed == exp_ac }
+            .Err(.NulByte { .. }) => { assert false }
+        }
+        checked += 1u64
+    }
+    assert checked == 24u64
+}

@@ -1,0 +1,341 @@
+/// Comprehensive unit tests for POSIX shell splitting (`shell-words 1.1.1` parity,
+/// `shlex 2.0.1` parity, arbitrary non-UTF-8 bytes, `WordIter` zero-alloc cursor,
+/// exact error offsets, `SplitOptions`, Bash ANSI-C `$'...'`, and Windows `CommandLineToArgvW`).
+namespace shell_words
+
+priv fn assert_str_vec_eq(actual: Vec<str>, expected: [str]) {
+    assert actual.len() == expected.len()
+    let i: u64 = 0u64
+    while i < expected.len() {
+        assert actual[i] == expected[i]
+        i += 1u64
+    }
+}
+
+priv fn assert_split_ok(input: str, expected: [str]) fails { ParseError } {
+    let words: Vec<str> = split(input)?
+    assert_str_vec_eq(words, expected)
+    assert count_words(input, SplitOptions.shell_words())? == expected.len()
+}
+
+priv fn assert_shlex_ok(input: str, expected: [str]) fails { ParseError } {
+    let words: Vec<str> = split_shlex(input)?
+    assert_str_vec_eq(words, expected)
+    assert count_words(input, SplitOptions.shlex())? == expected.len()
+}
+
+// ---------------------------------------------------------------------------
+// 1. tmiasko/shell-words 1.1.1 Full Test Suite Parity
+// ---------------------------------------------------------------------------
+
+test "shell_words_split_empty_and_whitespace" {
+    assert_split_ok("", [])?
+    assert_split_ok("     a", ["a"])?
+    assert_split_ok("\t\t\t\tbar", ["bar"])?
+    assert_split_ok("\t \nc", ["c"])?
+    assert_split_ok("a  ", ["a"])?
+    assert_split_ok("b\t", ["b"])?
+    assert_split_ok("c\t \n \n \n", ["c"])?
+    assert_split_ok("d\n\n", ["d"])?
+    assert_split_ok("   \t\n  \t  ", [])?
+}
+
+test "shell_words_split_carriage_return_is_not_special" {
+    assert_split_ok("c\ra\r'\r'\r", ["c\ra\r\r\r"])?
+}
+
+test "shell_words_split_single_quotes" {
+    assert_split_ok("''", [""])?
+    assert_split_ok("'a'", ["a"])?
+    assert_split_ok("'\\'", ["\\"])?
+    assert_split_ok("' \\ '", [" \\ "])?
+    assert_split_ok("'#'", ["#"])?
+    assert_split_ok("'a\nb\tc'", ["a\nb\tc"])?
+}
+
+test "shell_words_split_double_quotes" {
+    assert_split_ok("\"\"", [""])?
+    assert_split_ok("\"\"\"\"", [""])?
+    assert_split_ok("\"a b c' d\"", ["a b c' d"])?
+    assert_split_ok("\"\\a\"", ["\\a"])?
+    assert_split_ok("\"\u{24}\"", ["\u{24}"])?
+    assert_split_ok("\"\\\u{24}\"", ["\u{24}"])?
+    assert_split_ok("\"`\"", ["`"])?
+    assert_split_ok("\"\\`\"", ["`"])?
+    assert_split_ok("\"\\\"\"", ["\""])?
+    assert_split_ok("\"\\\\\"", ["\\"])?
+    assert_split_ok("\"\n\"", ["\n"])?
+    assert_split_ok("\"\\\n\"", [""])?
+}
+
+test "shell_words_split_unquoted_and_line_continuations" {
+    assert_split_ok("\\|\\&\\;", ["|&;"])?
+    assert_split_ok("\\<\\>", ["<>"])?
+    assert_split_ok("\\(\\)", ["()"])?
+    assert_split_ok("\\\u{24}", ["\u{24}"])?
+    assert_split_ok("\\`", ["`"])?
+    assert_split_ok("\\\"", ["\""])?
+    assert_split_ok("\\'", ["'"])?
+    assert_split_ok("\\\n", [])?
+    assert_split_ok(" \\\n \n", [])?
+    assert_split_ok("a\nb\nc", ["a", "b", "c"])?
+    assert_split_ok("a\\\nb\\\nc", ["abc"])?
+    assert_split_ok("foo bar baz", ["foo", "bar", "baz"])?
+    assert_split_ok("\\🦉", ["🦉"])?
+    // Adjacent quotes and mixed segments
+    assert_split_ok("a'b'\"c\"", ["abc"])?
+    assert_split_ok("''\"\"''", [""])?
+    assert_split_ok("foo'bar'\"baz\"qux", ["foobarbazqux"])?
+}
+
+test "shell_words_split_trailing_backslash" {
+    assert_split_ok("\\", ["\\"])?
+    assert_split_ok(" \\", ["\\"])?
+    assert_split_ok("a\\", ["a\\"])?
+}
+
+test "shell_words_split_comments" {
+    assert_split_ok(" x # comment ", ["x"])?
+    assert_split_ok(" w1#w2 ", ["w1#w2"])?
+    assert_split_ok("'not really a # comment'", ["not really a # comment"])?
+    assert_split_ok(" a # very long comment \n b # another comment", ["a", "b"])?
+    assert_split_ok("\\#notcomment", ["#notcomment"])?
+    assert_split_ok("\\\n#comment\nfoo", ["foo"])?
+}
+
+test "shell_words_split_errors_and_offsets" {
+    let r1: Result<Vec<str>, ParseError> = try split("'abc")
+    assert r1 == .Err(.UnclosedSingleQuote { offset: 0u64 })
+
+    let r2: Result<Vec<str>, ParseError> = try split("\"")
+    assert r2 == .Err(.UnclosedDoubleQuote { offset: 0u64 })
+
+    let r3: Result<Vec<str>, ParseError> = try split("'\\")
+    assert r3 == .Err(.UnclosedSingleQuote { offset: 0u64 })
+
+    let r4: Result<Vec<str>, ParseError> = try split("foo \"bar\\")
+    assert r4 == .Err(.UnclosedDoubleQuote { offset: 4u64 })
+
+    let r5: Result<Vec<str>, ParseError> = try split("ab 'cd' 'ef")
+    assert r5 == .Err(.UnclosedSingleQuote { offset: 8u64 })
+}
+
+// ---------------------------------------------------------------------------
+// 2. comex/rust-shlex 2.0.1 Full Test Suite Parity (str & bytes)
+// ---------------------------------------------------------------------------
+
+test "shlex_split_all_upstream_items" {
+    assert_shlex_ok("foo\u{24}baz", ["foo\u{24}baz"])?
+    assert_shlex_ok("foo baz", ["foo", "baz"])?
+    assert_shlex_ok("foo\"bar\"baz", ["foobarbaz"])?
+    assert_shlex_ok("foo \"bar\"baz", ["foo", "barbaz"])?
+    assert_shlex_ok("   foo \nbar", ["foo", "bar"])?
+    assert_shlex_ok("foo\\\nbar", ["foobar"])?
+    assert_shlex_ok("\"foo\\\nbar\"", ["foobar"])?
+    assert_shlex_ok("'baz\\\u{24}b'", ["baz\\\u{24}b"])?
+    assert_shlex_ok("foo #bar\nbaz", ["foo", "baz"])?
+    assert_shlex_ok("foo #bar", ["foo"])?
+    assert_shlex_ok("foo#bar", ["foo#bar"])?
+    assert_shlex_ok("'\\n'", ["\\n"])?
+    assert_shlex_ok("'\\\\n'", ["\\\\n"])?
+
+    // shlex error cases with exact offsets
+    let e1: Result<Vec<str>, ParseError> = try split_shlex("'baz\\''")
+    assert e1 == .Err(.UnclosedSingleQuote { offset: 6u64 })
+
+    let e2: Result<Vec<str>, ParseError> = try split_shlex("\\")
+    assert e2 == .Err(.TrailingBackslash { offset: 0u64 })
+
+    let e3: Result<Vec<str>, ParseError> = try split_shlex("foo\\")
+    assert e3 == .Err(.TrailingBackslash { offset: 3u64 })
+
+    let e4: Result<Vec<str>, ParseError> = try split_shlex("\"\\")
+    assert e4 == .Err(.UnclosedDoubleQuote { offset: 0u64 })
+
+    let e5: Result<Vec<str>, ParseError> = try split_shlex("'\\")
+    assert e5 == .Err(.UnclosedSingleQuote { offset: 0u64 })
+
+    let e6: Result<Vec<str>, ParseError> = try split_shlex("\"")
+    assert e6 == .Err(.UnclosedDoubleQuote { offset: 0u64 })
+
+    let e7: Result<Vec<str>, ParseError> = try split_shlex("'")
+    assert e7 == .Err(.UnclosedSingleQuote { offset: 0u64 })
+
+    let e8: Result<Vec<str>, ParseError> = try split_shlex("foo\"#bar")
+    assert e8 == .Err(.UnclosedDoubleQuote { offset: 3u64 })
+}
+
+test "shlex_word_iter_line_no" {
+    let it: WordIter = WordIter.shlex("\nfoo\nbar")
+    let buf: [u8; 32] = [0u8; 32]
+    let .Some(n1) = it.next_into(mut buf)? else { assert false; return () }
+    assert slice_eq(buf[0u64..n1], "foo")
+    assert it.line_no() == 2u64
+
+    let .Some(n2) = it.next_into(mut buf)? else { assert false; return () }
+    assert slice_eq(buf[0u64..n2], "bar")
+    assert it.line_no() == 3u64
+
+    assert it.next_into(mut buf)? is .None
+    assert it.is_empty()
+}
+
+test "split_bytes_non_utf8_arbitrary_bytes" {
+    // Mirrors rust-shlex/src/bytes.rs INVALID_UTF8 = b"\xa1" plus multi-word binary args
+    let raw1: [u8; 1] = [0xA1u8]
+    let w1: Vec<Vec<u8>> = split_bytes_shlex(raw1)?
+    assert w1.len() == 1u64
+    assert slice_eq(w1[0u64].view_of(), raw1)
+
+    let raw2: [u8; 11] = [
+        0x27u8, 0x61u8, 0x80u8, 0x62u8, 0x20u8, 0xFFu8, 0x27u8, 0x20u8, 0xFEu8, 0x41u8, 0x42u8,
+    ]
+    let w2: Vec<Vec<u8>> = split_bytes(raw2)?
+    assert w2.len() == 2u64
+    let exp0: [u8; 5] = [0x61u8, 0x80u8, 0x62u8, 0x20u8, 0xFFu8]
+    let exp1: [u8; 3] = [0xFEu8, 0x41u8, 0x42u8]
+    assert slice_eq(w2[0u64].view_of(), exp0)
+    assert slice_eq(w2[1u64].view_of(), exp1)
+
+    // Trying to decode invalid UTF-8 word into str returns InvalidUtf8 cleanly.
+    let it: WordIter = WordIter.new(raw1)
+    let bad_str: Result<Option<str>, ParseError> = try it.next_str()
+    assert bad_str == .Err(.InvalidUtf8 { offset: 0u64 })
+}
+
+// ---------------------------------------------------------------------------
+// 3. SplitOptions Customization & BufferTooSmall Retry Semantics
+// ---------------------------------------------------------------------------
+
+test "split_options_crlf_comments_and_bash_ansi_c" {
+    // CRLF whitespace mode
+    let crlf_words: Vec<str> = split_with("a\rb\r\nc\td", SplitOptions.posix_crlf())?
+    assert_str_vec_eq(crlf_words, ["a", "b", "c", "d"])
+
+    // Comments disabled
+    let no_cmt: SplitOptions = SplitOptions.shell_words().with_comments(false)
+    let cmt_words: Vec<str> = split_with("echo #not-a-comment", no_cmt)?
+    assert_str_vec_eq(cmt_words, ["echo", "#not-a-comment"])
+
+    // Bash ANSI-C $'...' decoding
+    let bash_line: str = "printf \u{24}'a\\nb\\tc\\r\\x41\\u00e9\\U0001f989\\101\\\\\\'\\e'"
+    let bw: Vec<str> = split_with(bash_line, SplitOptions.bash())?
+    assert_str_vec_eq(bw, ["printf", "a\nb\tc\rAé🦉A\\'\u{1b}"])
+
+    // Unclosed ANSI-C $'...' reports exact opening quote offset
+    let bad_ansi: Result<Vec<str>, ParseError> = try split_with("x \u{24}'unclosed", SplitOptions.bash())
+    assert bad_ansi == .Err(.UnclosedSingleQuote { offset: 3u64 })
+}
+
+test "word_iter_buffer_too_small_restores_cursor_for_retry" {
+    let it: WordIter = WordIter.new("ok superlongword tail")
+    let tiny: [u8; 4] = [0u8; 4]
+
+    let .Some(n0) = it.next_into(mut tiny)? else { assert false; return () }
+    assert slice_eq(tiny[0u64..n0], "ok")
+
+    let pos_before: u64 = it.position()
+    let line_before: u64 = it.line_no()
+    let fail_res: Result<Option<u64>, ParseError> = try it.next_into(mut tiny)
+    assert fail_res == .Err(.BufferTooSmall { needed: 13u64, capacity: 4u64 })
+    // Cursor rewound cleanly to start of "superlongword"
+    assert it.position() >= pos_before
+    assert it.line_no() == line_before
+
+    let big: [u8; 32] = [0u8; 32]
+    let .Some(n1) = it.next_into(mut big)? else { assert false; return () }
+    assert slice_eq(big[0u64..n1], "superlongword")
+
+    let .Some(n2) = it.next_into(mut tiny)? else { assert false; return () }
+    assert slice_eq(tiny[0u64..n2], "tail")
+
+    assert it.next_into(mut tiny)? is .None
+}
+
+// ---------------------------------------------------------------------------
+// 4. Windows CommandLineToArgvW Splitting
+// ---------------------------------------------------------------------------
+
+test "split_windows_msvc_2n_2n_plus_1_rules" {
+    // Classic Microsoft CRT / CommandLineToArgvW test vectors
+    assert_str_vec_eq(split_windows("\"abc\" d e")?, ["abc", "d", "e"])
+    assert_str_vec_eq(split_windows("a\\\\\\b d\"e f\"g h")?, ["a\\\\\\b", "de fg", "h"])
+    assert_str_vec_eq(split_windows("a\\\\\\\"b c d")?, ["a\\\"b", "c", "d"])
+    assert_str_vec_eq(split_windows("a\\\\\\\\\"b c\" d e")?, ["a\\\\b c", "d", "e"])
+    assert_str_vec_eq(split_windows("\"a b\\\\\" c")?, ["a b\\", "c"])
+    assert_str_vec_eq(split_windows("\"\" \"\"\"\" \"a\"\"b\"")?, ["", "\"", "a\"b"])
+    assert_str_vec_eq(split_windows("   \t  ")?, [])
+
+    // CommandLineToArgvW argv[0] mode: backslashes in program path stay literal
+    let w0: Vec<str> = split_windows_argv0("\"C:\\Program Files\\App\\\" \"arg\\\"1\"")?
+    assert_str_vec_eq(w0, ["C:\\Program Files\\App\\", "arg\"1"])
+}
+
+test "split_long_word_exceeding_stack_fast_path_posix_and_windows" {
+    // Build a >300-byte quoted word to exercise the BufferTooSmall retry allocation path.
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(340u64)
+    b.push_byte(0x27u8)
+    let i: u64 = 0u64
+    while i < 320u64 {
+        b.push_byte((97u64 + (i % 26u64)).to_u8())
+        i += 1u64
+    }
+    b.push_byte(0x27u8)
+    b.push_byte(0x20u8)
+    b.push_str("end")
+    let line: str = b.into_str_lossy()
+
+    let w_posix: Vec<str> = split(line)?
+    assert w_posix.len() == 2u64
+    assert w_posix[0u64].len() == 320u64
+    assert w_posix[1u64] == "end"
+
+    // Same for WindowsWordIter >256 bytes
+    let wb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(340u64)
+    wb.push_byte(0x22u8)
+    let j: u64 = 0u64
+    while j < 320u64 {
+        wb.push_byte((65u64 + (j % 26u64)).to_u8())
+        j += 1u64
+    }
+    wb.push_byte(0x22u8)
+    wb.push_byte(0x20u8)
+    wb.push_str("tail")
+    let wline: str = wb.into_str_lossy()
+    let w_win: Vec<str> = split_windows(wline)?
+    assert w_win.len() == 2u64
+    assert w_win[0u64].len() == 320u64
+    assert w_win[1u64] == "tail"
+}
+
+test "split_shlex_vs_shell_words_line_continuation_and_accessors" {
+    // POSIX / shell-words discards delimiter line continuation; shlex 2.0.1 emits empty word.
+    assert_split_ok("\\\n", [])?
+    assert_shlex_ok("\\\n", [""])?
+    assert_split_ok("foo \\\n bar", ["foo", "bar"])?
+    assert_shlex_ok("foo \\\n bar", ["foo", "", "bar"])?
+    assert_split_ok("\\\nfoo", ["foo"])?
+    assert_shlex_ok("\\\nfoo", ["foo"])?
+
+    // Cursor accessors & SplitOptions builders
+    let opts: SplitOptions = SplitOptions.default()
+        .with_comments(true)
+        .with_cr_as_whitespace(false)
+        .with_trailing_backslash_error(true)
+        .with_backslash_newline_starts_word(false)
+        .with_ansi_c_quotes(false)
+    let it: WordIter = WordIter.with_options("alpha beta", opts)
+    assert it.options() == opts
+    let buf: [u8; 16] = [0u8; 16]
+    let .Some(n0) = it.next_into(mut buf)? else { assert false; return () }
+    assert slice_eq(buf[0u64..n0], "alpha")
+    assert slice_eq(it.remaining(), " beta")
+    assert !it.is_empty()
+
+    let wit: WindowsWordIter = WindowsWordIter.new("one two")
+    let .Some(wn0) = wit.next_into(mut buf)? else { assert false; return () }
+    assert slice_eq(buf[0u64..wn0], "one")
+    assert slice_eq(wit.remaining(), " two")
+    assert wit.position() == 3u64
+}
+

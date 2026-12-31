@@ -1,0 +1,604 @@
+/// POSIX Shell (IEEE Std 1003.1 §2.2), `shell-words 1.1.1`, `shlex 2.0.1`,
+/// and Bash ANSI-C (`$'...'`) word splitting over `str` and arbitrary `[u8]` bytes.
+///
+/// Features the zero-allocation `@derive(Copy)` streaming cursor `WordIter` whose
+/// `next_into(mut out: [u8])` method operates with **0 heap allocations** (proven by
+/// `@budget(max_heap_allocs: 0)`), plus convenience `split` / `split_bytes` helpers.
+namespace shell_words
+
+/// Zero-allocation streaming POSIX shell word cursor over `[u8]`.
+///
+/// Use `WordIter.next_into(mut out)` to decode each word directly into a
+/// caller-owned buffer with **0 heap allocations**. On `ParseError.BufferTooSmall`,
+/// `WordIter` restores its cursor position and `line_no` so callers can retry with
+/// a buffer of `needed` bytes.
+@derive(Copy)
+pub struct WordIter {
+    priv input: [u8]
+    priv pos: u64
+    priv line_no: u64
+    priv options: SplitOptions
+}
+
+/// Create a `WordIter` using `SplitOptions.shell_words()` (exact `shell-words 1.1.1` semantics).
+@inline
+pub fn WordIter.new(input: [u8]) -> WordIter {
+    WordIter {
+        input,
+        pos: 0u64,
+        line_no: 1u64,
+        options: SplitOptions.shell_words(),
+    }
+}
+
+/// Create a `WordIter` using `SplitOptions.shlex()` (exact `shlex 2.0.1` semantics).
+@inline
+pub fn WordIter.shlex(input: [u8]) -> WordIter {
+    WordIter {
+        input,
+        pos: 0u64,
+        line_no: 1u64,
+        options: SplitOptions.shlex(),
+    }
+}
+
+/// Create a `WordIter` with explicit `SplitOptions`.
+@inline
+pub fn WordIter.with_options(input: [u8], options: SplitOptions) -> WordIter {
+    WordIter {
+        input,
+        pos: 0u64,
+        line_no: 1u64,
+        options,
+    }
+}
+
+/// Current byte offset in the input slice.
+@inline
+pub fn WordIter.position(it: WordIter) -> u64 {
+    it.pos
+}
+
+/// 1-based line number tracked across `\n` (`0x0A`) bytes (mirrors `shlex::Shlex::line_no`).
+@inline
+pub fn WordIter.line_no(it: WordIter) -> u64 {
+    it.line_no
+}
+
+/// Unconsumed tail of the input slice.
+@inline
+pub fn WordIter.remaining(it: WordIter) -> [u8] {
+    it.input[it.pos..it.input.len()]
+}
+
+/// True when the cursor has reached the end of the input slice.
+@inline
+pub fn WordIter.is_empty(it: WordIter) -> bool {
+    it.pos >= it.input.len()
+}
+
+/// Active `SplitOptions` of this cursor.
+@inline
+pub fn WordIter.options(it: WordIter) -> SplitOptions {
+    it.options
+}
+
+@inline(always)
+priv fn is_ws_byte(b: u8, cr_as_ws: bool) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || (cr_as_ws && b == 0x0Du8)
+}
+
+@inline(always)
+priv fn emit_byte(mut out: [u8], cap: u64, mut written: u64, b: u8) {
+    if written < cap {
+        out[written] = b
+    }
+    written += 1u64
+}
+
+/// Decode the body of a POSIX.1-2024 / Bash ANSI-C `$'...'` string starting immediately
+/// after the opening `'` (at `q_off`). Zero heap allocations.
+priv fn decode_ansi_c_into(
+    mut it: WordIter,
+    q_off: u64,
+    mut out: [u8],
+    cap: u64,
+    mut written: u64,
+) fails { ParseError } {
+    let n: u64 = it.input.len()
+    while it.pos < n {
+        let c: u8 = it.input[it.pos]
+        it.pos += 1u64
+        if c == 0x27u8 {
+            return ()
+        }
+        if c != 0x5Cu8 {
+            if c == 0x0Au8 {
+                it.line_no += 1u64
+            }
+            emit_byte(mut out, cap, mut written, c)
+            continue
+        }
+        if it.pos >= n {
+            fail .UnclosedSingleQuote { offset: q_off }
+        }
+        let esc: u8 = it.input[it.pos]
+        it.pos += 1u64
+        if esc == 97u8 {
+            // \a
+            emit_byte(mut out, cap, mut written, 0x07u8)
+        } else if esc == 98u8 {
+            // \b
+            emit_byte(mut out, cap, mut written, 0x08u8)
+        } else if esc == 101u8 || esc == 69u8 {
+            // \e, \E
+            emit_byte(mut out, cap, mut written, 0x1Bu8)
+        } else if esc == 102u8 {
+            // \f
+            emit_byte(mut out, cap, mut written, 0x0Cu8)
+        } else if esc == 110u8 {
+            // \n
+            emit_byte(mut out, cap, mut written, 0x0Au8)
+        } else if esc == 114u8 {
+            // \r
+            emit_byte(mut out, cap, mut written, 0x0Du8)
+        } else if esc == 116u8 {
+            // \t
+            emit_byte(mut out, cap, mut written, 0x09u8)
+        } else if esc == 118u8 {
+            // \v
+            emit_byte(mut out, cap, mut written, 0x0Bu8)
+        } else if esc == 0x5Cu8 || esc == 0x27u8 || esc == 0x22u8 || esc == 0x3Fu8 {
+            // \\ \' \" \?
+            emit_byte(mut out, cap, mut written, esc)
+        } else if esc == 120u8 {
+            // \xH or \xHH (1..2 hex digits)
+            let val: u32 = 0u32
+            let digits: u64 = 0u64
+            while digits < 2u64 && it.pos < n {
+                if parse_hex_digit(it.input[it.pos]) is .Some(d) {
+                    val = (val << 4u32) | d.to_u32()
+                    it.pos += 1u64
+                    digits += 1u64
+                } else {
+                    break
+                }
+            }
+            if digits > 0u64 {
+                emit_byte(mut out, cap, mut written, (val & 0xFFu32).to_u8())
+            } else {
+                emit_byte(mut out, cap, mut written, 0x5Cu8)
+                emit_byte(mut out, cap, mut written, esc)
+            }
+        } else if esc == 117u8 || esc == 85u8 {
+            // \uHHHH (1..4 hex) or \UHHHHHHHH (1..8 hex)
+            let max_d: u64 = if esc == 117u8 { 4u64 } else { 8u64 }
+            let cp: u32 = 0u32
+            let digits: u64 = 0u64
+            while digits < max_d && it.pos < n {
+                if parse_hex_digit(it.input[it.pos]) is .Some(d) {
+                    cp = (cp << 4u32) | d.to_u32()
+                    it.pos += 1u64
+                    digits += 1u64
+                } else {
+                    break
+                }
+            }
+            if digits > 0u64 {
+                let enc_len: u64 = encode_utf8_scalar_into(cp, mut out, written)
+                written += enc_len
+            } else {
+                emit_byte(mut out, cap, mut written, 0x5Cu8)
+                emit_byte(mut out, cap, mut written, esc)
+            }
+        } else if esc >= 48u8 && esc <= 55u8 {
+            // Octal \nnn (1..3 octal digits)
+            let val: u32 = (esc - 48u8).to_u32()
+            let extra: u64 = 0u64
+            while extra < 2u64 && it.pos < n {
+                let od: u8 = it.input[it.pos]
+                if od >= 48u8 && od <= 55u8 {
+                    val = (val << 3u32) | (od - 48u8).to_u32()
+                    it.pos += 1u64
+                    extra += 1u64
+                } else {
+                    break
+                }
+            }
+            emit_byte(mut out, cap, mut written, (val & 0xFFu32).to_u8())
+        } else if esc == 99u8 {
+            // \cX control character
+            if it.pos >= n {
+                fail .UnclosedSingleQuote { offset: q_off }
+            }
+            let ctrl: u8 = it.input[it.pos]
+            it.pos += 1u64
+            if ctrl == 0x3Fu8 {
+                emit_byte(mut out, cap, mut written, 0x7Fu8)
+            } else {
+                emit_byte(mut out, cap, mut written, ctrl & 0x1Fu8)
+            }
+        } else {
+            if esc == 0x0Au8 {
+                it.line_no += 1u64
+            }
+            emit_byte(mut out, cap, mut written, 0x5Cu8)
+            emit_byte(mut out, cap, mut written, esc)
+        }
+    }
+    fail .UnclosedSingleQuote { offset: q_off }
+}
+
+/// Read the next shell word into `out`, returning `.Some(written_len)` or `.None` at EOF.
+///
+/// Performs **0 heap allocations** (proven via `@budget(max_heap_allocs: 0)`).
+/// If `out` is smaller than the decoded word, the cursor's `pos` and `line_no` are
+/// restored before failing with `ParseError.BufferTooSmall { needed, capacity }`.
+pub fn WordIter.next_into(mut it: WordIter, mut out: [u8]) -> Option<u64> fails { ParseError } {
+    let n: u64 = it.input.len()
+    let cr_ws: bool = it.options.cr_as_whitespace
+    let comments: bool = it.options.comments
+    let bs_nl_starts: bool = it.options.backslash_newline_starts_word
+
+    // Phase 1: Skip delimiters, comments, and (in POSIX/shell_words mode) delimiter line continuations.
+    while it.pos < n {
+        let b: u8 = it.input[it.pos]
+        if is_ws_byte(b, cr_ws) {
+            if b == 0x0Au8 {
+                it.line_no += 1u64
+            }
+            it.pos += 1u64
+            continue
+        }
+        if comments && b == 0x23u8 {
+            // '#' comment runs until '\n' or EOF.
+            it.pos += 1u64
+            while it.pos < n {
+                let cb: u8 = it.input[it.pos]
+                it.pos += 1u64
+                if cb == 0x0Au8 {
+                    it.line_no += 1u64
+                    break
+                }
+            }
+            continue
+        }
+        if b == 0x5Cu8 && !bs_nl_starts {
+            if it.pos + 1u64 < n && it.input[it.pos + 1u64] == 0x0Au8 {
+                it.pos += 2u64
+                it.line_no += 1u64
+                continue
+            }
+        }
+        break
+    }
+
+    if it.pos >= n {
+        return .None
+    }
+
+    // Save position at the start of the word so BufferTooSmall is safely retryable.
+    let saved_pos: u64 = it.pos
+    let saved_line: u64 = it.line_no
+    let cap: u64 = out.len()
+    let written: u64 = 0u64
+    let ansi_c: bool = it.options.ansi_c_quotes
+    let trail_bs_err: bool = it.options.trailing_backslash_error
+
+    // Phase 2: Consume and unquote one complete shell word.
+    while it.pos < n {
+        let b: u8 = it.input[it.pos]
+        if is_ws_byte(b, cr_ws) {
+            break
+        }
+        if b == 0x27u8 {
+            // Single-quoted segment '...' (strictly literal, no escapes).
+            let q_off: u64 = it.pos
+            it.pos += 1u64
+            let closed: bool = false
+            while it.pos < n {
+                let c: u8 = it.input[it.pos]
+                it.pos += 1u64
+                if c == 0x27u8 {
+                    closed = true
+                    break
+                }
+                if c == 0x0Au8 {
+                    it.line_no += 1u64
+                }
+                emit_byte(mut out, cap, mut written, c)
+            }
+            if !closed {
+                fail .UnclosedSingleQuote { offset: q_off }
+            }
+        } else if b == 0x22u8 {
+            // Double-quoted segment "..." (POSIX §2.2.3: $, `, ", \, and <LF> after \).
+            let q_off: u64 = it.pos
+            it.pos += 1u64
+            let closed: bool = false
+            while it.pos < n {
+                let c: u8 = it.input[it.pos]
+                it.pos += 1u64
+                if c == 0x22u8 {
+                    closed = true
+                    break
+                }
+                if c == 0x5Cu8 {
+                    if it.pos >= n {
+                        fail .UnclosedDoubleQuote { offset: q_off }
+                    }
+                    let c2: u8 = it.input[it.pos]
+                    it.pos += 1u64
+                    if c2 == 0x0Au8 {
+                        it.line_no += 1u64
+                    } else if c2 == 0x24u8 || c2 == 0x60u8 || c2 == 0x22u8 || c2 == 0x5Cu8 {
+                        emit_byte(mut out, cap, mut written, c2)
+                    } else {
+                        emit_byte(mut out, cap, mut written, 0x5Cu8)
+                        emit_byte(mut out, cap, mut written, c2)
+                    }
+                } else {
+                    if c == 0x0Au8 {
+                        it.line_no += 1u64
+                    }
+                    emit_byte(mut out, cap, mut written, c)
+                }
+            }
+            if !closed {
+                fail .UnclosedDoubleQuote { offset: q_off }
+            }
+        } else if ansi_c && b == 0x24u8 && it.pos + 1u64 < n && it.input[it.pos + 1u64] == 0x27u8 {
+            // Bash / POSIX.1-2024 ANSI-C $'...' segment.
+            let q_off: u64 = it.pos + 1u64
+            it.pos += 2u64
+            decode_ansi_c_into(mut it, q_off, mut out, cap, mut written)?
+        } else if b == 0x5Cu8 {
+            // Unquoted backslash escape / line continuation.
+            let bs_off: u64 = it.pos
+            it.pos += 1u64
+            if it.pos >= n {
+                if trail_bs_err {
+                    fail .TrailingBackslash { offset: bs_off }
+                }
+                emit_byte(mut out, cap, mut written, 0x5Cu8)
+                break
+            }
+            let c2: u8 = it.input[it.pos]
+            it.pos += 1u64
+            if c2 == 0x0Au8 {
+                it.line_no += 1u64
+            } else {
+                emit_byte(mut out, cap, mut written, c2)
+            }
+        } else {
+            it.pos += 1u64
+            emit_byte(mut out, cap, mut written, b)
+        }
+    }
+
+    if written > cap {
+        it.pos = saved_pos
+        it.line_no = saved_line
+        fail .BufferTooSmall { needed: written, capacity: cap }
+    }
+    .Some(written)
+}
+
+/// Count words and validate quoting syntax across `input` with **0 heap allocations**.
+pub fn count_words(input: [u8], options: SplitOptions) -> u64 fails { ParseError } {
+    count_words_scan(input, options)?
+}
+
+/// Internal zero-alloc word scanner that counts words without needing an output buffer.
+priv fn count_words_scan(input: [u8], options: SplitOptions) -> u64 fails { ParseError } {
+    let it: WordIter = WordIter.with_options(input, options)
+    let n: u64 = it.input.len()
+    let cr_ws: bool = it.options.cr_as_whitespace
+    let comments: bool = it.options.comments
+    let bs_nl_starts: bool = it.options.backslash_newline_starts_word
+    let ansi_c: bool = it.options.ansi_c_quotes
+    let trail_bs_err: bool = it.options.trailing_backslash_error
+    let dummy: [u8; 0] = []
+    let count: u64 = 0u64
+
+    loop {
+        while it.pos < n {
+            let b: u8 = it.input[it.pos]
+            if is_ws_byte(b, cr_ws) {
+                if b == 0x0Au8 {
+                    it.line_no += 1u64
+                }
+                it.pos += 1u64
+                continue
+            }
+            if comments && b == 0x23u8 {
+                it.pos += 1u64
+                while it.pos < n {
+                    let cb: u8 = it.input[it.pos]
+                    it.pos += 1u64
+                    if cb == 0x0Au8 {
+                        it.line_no += 1u64
+                        break
+                    }
+                }
+                continue
+            }
+            if b == 0x5Cu8 && !bs_nl_starts {
+                if it.pos + 1u64 < n && it.input[it.pos + 1u64] == 0x0Au8 {
+                    it.pos += 2u64
+                    it.line_no += 1u64
+                    continue
+                }
+            }
+            break
+        }
+        if it.pos >= n {
+            return count
+        }
+        let dummy_written: u64 = 0u64
+        while it.pos < n {
+            let b: u8 = it.input[it.pos]
+            if is_ws_byte(b, cr_ws) {
+                break
+            }
+            if b == 0x27u8 {
+                let q_off: u64 = it.pos
+                it.pos += 1u64
+                let closed: bool = false
+                while it.pos < n {
+                    let c: u8 = it.input[it.pos]
+                    it.pos += 1u64
+                    if c == 0x27u8 {
+                        closed = true
+                        break
+                    }
+                    if c == 0x0Au8 {
+                        it.line_no += 1u64
+                    }
+                }
+                if !closed {
+                    fail .UnclosedSingleQuote { offset: q_off }
+                }
+            } else if b == 0x22u8 {
+                let q_off: u64 = it.pos
+                it.pos += 1u64
+                let closed: bool = false
+                while it.pos < n {
+                    let c: u8 = it.input[it.pos]
+                    it.pos += 1u64
+                    if c == 0x22u8 {
+                        closed = true
+                        break
+                    }
+                    if c == 0x5Cu8 {
+                        if it.pos >= n {
+                            fail .UnclosedDoubleQuote { offset: q_off }
+                        }
+                        let c2: u8 = it.input[it.pos]
+                        it.pos += 1u64
+                        if c2 == 0x0Au8 {
+                            it.line_no += 1u64
+                        }
+                    } else if c == 0x0Au8 {
+                        it.line_no += 1u64
+                    }
+                }
+                if !closed {
+                    fail .UnclosedDoubleQuote { offset: q_off }
+                }
+            } else if ansi_c && b == 0x24u8 && it.pos + 1u64 < n && it.input[it.pos + 1u64] == 0x27u8 {
+                let q_off: u64 = it.pos + 1u64
+                it.pos += 2u64
+                decode_ansi_c_into(mut it, q_off, mut dummy, 0u64, mut dummy_written)?
+            } else if b == 0x5Cu8 {
+                let bs_off: u64 = it.pos
+                it.pos += 1u64
+                if it.pos >= n {
+                    if trail_bs_err {
+                        fail .TrailingBackslash { offset: bs_off }
+                    }
+                    break
+                }
+                let c2: u8 = it.input[it.pos]
+                it.pos += 1u64
+                if c2 == 0x0Au8 {
+                    it.line_no += 1u64
+                }
+            } else {
+                it.pos += 1u64
+            }
+        }
+        count += 1u64
+    }
+}
+
+/// Read the next word into a freshly allocated `std.bytes.Bytes` buffer.
+priv fn word_iter_next_buf(mut it: WordIter) -> Option<std.bytes.Bytes> fails { ParseError } {
+    let stack: [u8; 256] = [0u8; 256]
+    let res: Result<Option<u64>, ParseError> = try it.next_into(mut stack)
+    match res {
+        .Ok(.None) => .None,
+        .Ok(.Some(len)) => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+            out.push_bytes(stack[0u64..len])
+            .Some(move out)
+        }
+        .Err(.BufferTooSmall { needed, .. }) => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(needed)
+            let dst: [u8] = out.slice_mut(0u64, needed)
+            let _ = it.next_into(mut dst)?
+            .Some(move out)
+        }
+        .Err(.UnclosedSingleQuote { offset }) => fail .UnclosedSingleQuote { offset },
+        .Err(.UnclosedDoubleQuote { offset }) => fail .UnclosedDoubleQuote { offset },
+        .Err(.TrailingBackslash { offset }) => fail .TrailingBackslash { offset },
+        .Err(.InvalidUtf8 { offset }) => fail .InvalidUtf8 { offset },
+    }
+}
+
+/// Read the next word as an owned `Vec<u8>` (supports arbitrary non-UTF-8 bytes).
+pub fn WordIter.next_bytes(mut it: WordIter) -> Option<Vec<u8>> fails { ParseError } {
+    match word_iter_next_buf(mut it)? {
+        .None => .None,
+        .Some(buf) => .Some(buf.into_vec()),
+    }
+}
+
+/// Read the next word as an owned UTF-8 `str`.
+pub fn WordIter.next_str(mut it: WordIter) -> Option<str> fails { ParseError } {
+    match word_iter_next_buf(mut it)? {
+        .None => .None,
+        .Some(buf) => {
+            let s: str = buf.into_str() catch {
+                std.Malformed { at } => fail .InvalidUtf8 { offset: at },
+            }
+            .Some(s)
+        }
+    }
+}
+
+/// Split an arbitrary byte slice into shell words using custom `SplitOptions`.
+pub fn split_bytes_with(input: [u8], options: SplitOptions) -> Vec<Vec<u8>> fails { ParseError } {
+    let it: WordIter = WordIter.with_options(input, options)
+    let words: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    loop {
+        let .Some(w) = it.next_bytes()? else { break }
+        words.push(move w)
+    }
+    words
+}
+
+/// Split an arbitrary byte slice into shell words (`SplitOptions.shell_words()`,
+/// exact `shell-words 1.1.1` parity, supports non-UTF-8 bytes like `shlex::bytes`).
+pub fn split_bytes(input: [u8]) -> Vec<Vec<u8>> fails { ParseError } {
+    split_bytes_with(input, SplitOptions.shell_words())?
+}
+
+/// Split an arbitrary byte slice into shell words (`SplitOptions.shlex()`,
+/// exact `shlex 2.0.1::bytes::split` parity).
+pub fn split_bytes_shlex(input: [u8]) -> Vec<Vec<u8>> fails { ParseError } {
+    split_bytes_with(input, SplitOptions.shlex())?
+}
+
+/// Split a UTF-8 command line string into words using custom `SplitOptions`.
+pub fn split_with(s: str, options: SplitOptions) -> Vec<str> fails { ParseError } {
+    let it: WordIter = WordIter.with_options(s, options)
+    let words: Vec<str> = Vec.new<str>()
+    loop {
+        let .Some(w) = it.next_str()? else { break }
+        words.push(w)
+    }
+    words
+}
+
+/// Split a UTF-8 command line string into words (`SplitOptions.shell_words()`,
+/// exact 1:1 parity with `tmiasko/shell-words 1.1.1::split`).
+pub fn split(s: str) -> Vec<str> fails { ParseError } {
+    split_with(s, SplitOptions.shell_words())?
+}
+
+/// Split a UTF-8 command line string into words (`SplitOptions.shlex()`,
+/// exact 1:1 parity with `comex/rust-shlex 2.0.1::split`).
+pub fn split_shlex(s: str) -> Vec<str> fails { ParseError } {
+    split_with(s, SplitOptions.shlex())?
+}
