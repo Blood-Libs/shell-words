@@ -23,3 +23,6 @@
 - `extras.blood` (511 LOC, 13 pub fn, 1 pub types)
 - `quote.blood` (672 LOC, 18 pub fn, 0 pub types)
 - `split.blood` (604 LOC, 7 pub fn, 1 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
