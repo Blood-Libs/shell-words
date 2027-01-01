@@ -1,0 +1,25 @@
+# shell-words (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc POSIX shell & Windows CommandLineToArgvW word splitting, quoting & ANSI-C escaping with 1:1 shell-words and shlex parity
+
+- Version: v0.1.0
+- Package name: shell_words
+- Install: `blood pkg add github:Blood-Libs/shell-words@v0.1.0 --name shell_words`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Systems, Binaries & Infra
+- Repository: https://github.com/Blood-Libs/shell-words
+- Docs: https://blood-libs.github.io/shell-words/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.648 ms vs Rust 1.148 ms (1.77x Rust/Blood)
+- WASM32: Blood 0.888 ms vs Rust 1.583 ms
+- Native ELF: Blood 152.5 KiB vs Rust 309.7 KiB (-51%)
+- Peak RSS: Blood 1864 KiB vs Rust 2276 KiB (-18%)
+
+## Modules (4 source files, 3055 LOC, 44 pub fn)
+- `error.blood` (391 LOC, 6 pub fn, 6 pub types)
+- `extras.blood` (511 LOC, 13 pub fn, 1 pub types)
+- `quote.blood` (672 LOC, 18 pub fn, 0 pub types)
+- `split.blood` (604 LOC, 7 pub fn, 1 pub types)
